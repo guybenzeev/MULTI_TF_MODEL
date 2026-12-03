@@ -44,7 +44,8 @@ double ProteinB::computeRate(
     const State& currentState,
     const Edit& edit,
     const std::vector<std::unique_ptr<SubChain>>& chain,
-    int nodeId
+    int nodeId,
+    const std::vector<float>&
 ) const {
     switch (edit.type) {
         case EditType::SLIDE_RIGHT:

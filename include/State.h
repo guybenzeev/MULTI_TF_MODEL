@@ -75,6 +75,10 @@ struct State {
         }
     }
 
+    bool isAvailable() const {
+        return isFree() && !occupied;
+    }
+    
     /** @return `true` when the site is free. */
     bool isFree() const {
         return state == StateType::FREE;

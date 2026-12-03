@@ -46,11 +46,16 @@ public:
         : Protein(1, 5)
     {}
 
+    std::unique_ptr<Protein> clone() const override {
+        return cloneModel<ProteinB>();
+    }
+
     /** @copydoc Protein::computeRate */
     double computeRate(
         const State& currentState,
         const Edit& edit,
         const std::vector<std::unique_ptr<SubChain>>& chain,
-        int nodeId
+        int nodeId,
+        const std::vector<float>& sequence = {}
     ) const override;
 };

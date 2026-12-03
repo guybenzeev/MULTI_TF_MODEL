@@ -10,7 +10,7 @@ from the simulator's CSV output and creating state and holding-time plots.
 
 ## Requirements
 
-- A C++17 compiler
+- A C++17 compiler with OpenMP support
 - Doxygen (optional, for API documentation)
 - Python 3 with NumPy and Matplotlib (optional, for visualization)
 
@@ -19,37 +19,58 @@ from the simulator's CSV output and creating state and holding-time plots.
 From the repository root:
 
 ```sh
-mkdir -p build
-c++ -std=c++17 -O2 -Wall -Wextra -Wpedantic \
-  -Iinclude src/*.cpp -o build/multitf-model
+make CXX=g++
 ```
+
+On macOS, use Homebrew GCC (replace the suffix with the installed version):
+
+```sh
+brew install gcc
+make CXX=g++-14
+```
+
+Apple Clang can also build with Homebrew's `libomp`:
+
+```sh
+brew install libomp
+libomp_prefix="$(brew --prefix libomp)"
+make CXX=clang++ OPENMP_CXXFLAGS="-Xpreprocessor -fopenmp -I${libomp_prefix}/include" \
+  OPENMP_LDLIBS="-L${libomp_prefix}/lib -lomp -Wl,-rpath,${libomp_prefix}/lib"
+```
+
+Use the same compiler and OpenMP flags with `make test` or `make benchmark`.
+The benchmark compares sequential execution with OpenMP using 1, 2, 4, and 8
+threads.
+
+`MultiTFMarkovChain::parallelOffBindingTest(onBindingTime, iterations, numThreads)`
+runs independent off-binding cycles on deep copies of the topology and its
+proteins. Implement `clone()` for custom topology or protein models used in
+parallel runs. Each clone must own its mutable state. Results are merged in
+worker order, with a nonempty first cycle always kept first. Exporting the
+merged history uses the existing CSV methods.
 
 ## Run
 
 ```sh
-./build/multitf-model [length] [run_time] [output.csv]
+./build/multitf-model [length] [on_binding_time] [output.csv] [num_threads]
 ```
 
 For example:
 
 ```sh
-./build/multitf-model 10 1000 data/events.csv
+./build/multitf-model 10 5 data/occupancy.csv 4
 ```
 
 Arguments are optional and positional:
 
 1. `length` is the number of sites in the strand.
-2. `run_time` is the simulated time limit.
-3. `output.csv` is the trajectory output path.
+2. `on_binding_time` is the time with new binding enabled in each cycle.
+3. `output.csv` is the occupancy CSV output path.
+4. `num_threads` is the requested OpenMP thread count (default 4).
 
-The CSV header records the strand length, number of sides, number of protein
-types, and requested run time. Each remaining row contains the event time,
-zero-based head-site index, edit type, one-based protein ID, and one-based
-strand side.
-
-The executable currently constructs a single-sided topology with `ProteinA`
-(width 3) and `ProteinB` (width 5). Add another `Protein` subclass and pass an
-instance to `SingleStrandTopo` to define another kinetic model.
+The executable runs 1,000 off-binding cycles with a single-sided `CoopTF` model.
+The occupancy CSV includes the strand length, binding-on interval, and cycle
+markers.
 
 ## API documentation
 

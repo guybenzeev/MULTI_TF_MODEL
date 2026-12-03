@@ -78,13 +78,17 @@ double SingleStrandTopo::computeRate(
         const State& currentState,
         const Edit& edit,
         const std::vector<std::unique_ptr<SubChain>>& chain,
-        const int nodeId
+        const int nodeId,
+        const std::vector<float>& sequence
 
     ) const {
         if(edit.type == EditType::SWITCH_SIDE){
             return 0.0;
         }
 
-        double rate = proteins_[edit.protein - 1]->computeRate(currentState, edit, chain, nodeId);
-        return rate;
+        const auto& protein = proteins_[edit.protein - 1];
+        if (edit.type == EditType::BIND_NS && protein->getNoOnBinding()) {
+            return 0.0;
+        }
+        return protein->computeRate(currentState, edit, chain, nodeId, sequence);
     }

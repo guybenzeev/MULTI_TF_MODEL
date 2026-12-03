@@ -16,11 +16,11 @@
  */
 class ProteinA : public Protein {
 private: 
-    const double sliding_rate_ = 2.0;    /**< Left/right sliding rate. */
+    const double sliding_rate_ = 0.5;    /**< Left/right sliding rate. */
     const double switch_side_rate_ = 0.1; /**< Strand-side switching rate. */
-    const double bind_ns_rate_ = 1.0;    /**< Non-specific binding rate. */
-    const double bind_s_rate_ = 0.5;     /**< Specific binding rate. */
-    const double unbind_ns_rate_ = 0.1;  /**< Non-specific unbinding rate. */
+    const double bind_ns_rate_ = 0.03;    /**< Non-specific binding rate. */
+    const double bind_s_rate_ = 0;     /**< Specific binding rate. */
+    const double unbind_ns_rate_ = 0.3;  /**< Non-specific unbinding rate. */
     const double unbind_s_rate_ = 0.05;  /**< Specific unbinding rate. */
 
 protected:
@@ -41,16 +41,21 @@ protected:
 
 
 public:
-    /** @brief Constructs Protein A with radius 1 and width 3. */
+    /** @brief Constructs Protein A with radius 1 and width 1. */
     ProteinA()
-        : Protein(1, 3)
+        : Protein(1, 1)
     {}
+
+    std::unique_ptr<Protein> clone() const override {
+        return cloneModel<ProteinA>();
+    }
 
     /** @copydoc Protein::computeRate */
     double computeRate(
         const State& currentState,
         const Edit& edit,
         const std::vector<std::unique_ptr<SubChain>>& chain,
-        int nodeId
+        int nodeId,
+        const std::vector<float>& sequence = {}
     ) const override;
 };

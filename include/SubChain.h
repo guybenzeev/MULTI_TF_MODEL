@@ -21,6 +21,8 @@
  */
 class SubChain {
 private:
+    friend class MultiTFMarkovChain;
+
     /** Topology shared with the owning chain. */
     const SubChainTopo& topo_;
 
@@ -42,6 +44,18 @@ public:
           currentState()
     {}
 
+    /**
+     * @brief Constructs a site with a specific initial state.
+     * @param topo Topology that defines edits and rates.
+     * @param nodeId Zero-based position in the strand.
+     * @param initialState Initial binding state for the site.
+     */
+    SubChain(const SubChainTopo& topo, int nodeId, const State& initialState)
+        : topo_(topo),
+          nodeId_(nodeId),
+          currentState(initialState)
+    {}
+
     /** @brief Destroys the site. */
     virtual ~SubChain() = default;
 
@@ -53,7 +67,8 @@ public:
      * @return Selected edit.
      * @throws std::runtime_error When no rate interval contains @p threshold.
      */
-    virtual Edit findNextEdit(double threshold, const std::vector<std::unique_ptr<SubChain>>& chain);
+    virtual Edit findNextEdit(double threshold, const std::vector<std::unique_ptr<SubChain>>& chain,
+                              const std::vector<float>& sequence = {});
 
     /**
      * @brief Sums the currently available edit rates.
@@ -61,7 +76,8 @@ public:
      * @return Total exit rate from this site.
      */
     virtual double getTotalExitRate(
-        const std::vector<std::unique_ptr<SubChain>>& chain
+        const std::vector<std::unique_ptr<SubChain>>& chain,
+        const std::vector<float>& sequence = {}
     );
 
     /**

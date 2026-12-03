@@ -34,13 +34,30 @@ public:
         buildPossibleEditsDict();
     }
 
+    std::unique_ptr<SubChainTopo> clone() const override {
+        if (typeid(*this) != typeid(SingleStrandTopo)) {
+            throw std::logic_error("Derived topology must implement clone().");
+        }
+        std::vector<std::unique_ptr<Protein>> proteins;
+        proteins.reserve(proteins_.size());
+        for (const auto& protein : proteins_) {
+            auto copy = protein->clone();
+            if (!copy) {
+                throw std::logic_error("Protein clone returned null.");
+            }
+            proteins.push_back(std::move(copy));
+        }
+        return std::make_unique<SingleStrandTopo>(std::move(proteins));
+    }
+
 protected:
     /** @copydoc SubChainTopo::computeRate */
     double computeRate(
         const State& currentState,
         const Edit& edit,
         const std::vector<std::unique_ptr<SubChain>>& chain,
-        const int nodeId
+        const int nodeId,
+        const std::vector<float>& sequence = {}
 
     ) const override;
 

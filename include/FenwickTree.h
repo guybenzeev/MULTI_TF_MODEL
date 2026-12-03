@@ -26,6 +26,9 @@ public:
      */
     explicit FenwickTree(int size);
 
+    /** @brief Clears the tree, reusing storage when possible. */
+    void reset(int size);
+
     /**
      * @brief Adds a difference to one value.
      * @param index Zero-based value index.

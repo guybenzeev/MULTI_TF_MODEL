@@ -4,6 +4,10 @@ FenwickTree::FenwickTree(int size)
     : tree_(size + 1, 0.0) {
 }
 
+void FenwickTree::reset(int size) {
+    tree_.assign(static_cast<std::size_t>(size) + 1, 0.0);
+}
+
 void FenwickTree::add(int index, double change) {
     ++index;
 

@@ -64,6 +64,11 @@ public:
     /** @brief Enables safe destruction through a topology base pointer. */
     virtual ~SubChainTopo() = default;
 
+    /** @brief Copies this topology and its mutable protein models for a worker. */
+    virtual std::unique_ptr<SubChainTopo> clone() const {
+        throw std::logic_error("Topology does not implement clone().");
+    }
+
     /** @return Number of modeled strand sides. */
     virtual int getNumSides() const {
         return num_sides_;
@@ -72,6 +77,18 @@ public:
     /** @return Number of available protein types. */
     virtual int getNumProteins() const {
         return static_cast<int>(proteins_.size());
+    }
+
+    /** @brief Enables or disables new binding for every protein model. */
+    void setNoOnBinding(bool value) const {
+        for (const auto& protein : proteins_) {
+            protein->setNoOnBinding(value);
+        }
+    }
+
+    /** @brief Sets the binding flag for one zero-based protein model. */
+    void setNoOnBinding(int proteinId, bool value) const {
+        proteins_.at(proteinId)->setNoOnBinding(value);
     }
 
     /** @return Largest protein footprint in sites. */
@@ -110,13 +127,15 @@ public:
      * @param edit Candidate transition.
      * @param chain Complete strand configuration.
      * @param nodeId Zero-based head-site index.
+     * @param sequence Per-site values, or an empty vector when absent.
      * @return Transition rate, or zero when the edit is unavailable.
      */
     virtual double computeRate(
         const State& currentState,
         const Edit& edit,
         const std::vector<std::unique_ptr<SubChain>>& chain,
-        const int nodeId
+        const int nodeId,
+        const std::vector<float>& sequence = {}
     ) const = 0;
 
     /**
