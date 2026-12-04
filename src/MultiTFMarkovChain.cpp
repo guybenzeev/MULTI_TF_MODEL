@@ -17,6 +17,16 @@
 #endif
 
 namespace {
+std::shared_ptr<ClusterTrackingResult> makeClusterResult(const ClusterTrackingConfig& config) {
+    auto result = std::make_shared<ClusterTrackingResult>();
+    result->retention = config.retention;
+    result->detailedIterations = config.detailedIterations;
+    result->initialSizeDistributionRecorded = config.recordInitialSizeDistribution;
+    result->physicalSamplingEnabled = config.physicalSamplingInterval.has_value() || !config.physicalSamplingTimes.empty();
+    result->aggregateTimes = config.aggregateTimes;
+    return result;
+}
+
 int fullTrajectoryCount(int iterations, RecordingMode mode, std::optional<int> requested) {
     if (iterations < 0) throw std::invalid_argument("Iterations must be nonnegative.");
     if (mode != RecordingMode::FULL_TRAJECTORY && mode != RecordingMode::WASHOUT_ONLY) {
@@ -293,8 +303,7 @@ void MultiTFMarkovChain::runOffBindingTest(float onBindingTime, int iterations,
         if (mode == RecordingMode::FULL_TRAJECTORY && !numFullTrajectories) captureInitialState();
         washoutDurations_ = std::move(durations);
         if (clusters.enabled) {
-            auto result = std::make_shared<ClusterTrackingResult>();
-            result->aggregateTimes = clusters.aggregateTimes;
+            auto result = makeClusterResult(clusters);
             clusterResults_ = std::move(result);
         }
         return;
@@ -303,8 +312,7 @@ void MultiTFMarkovChain::runOffBindingTest(float onBindingTime, int iterations,
     if (clusters.enabled) recorder.emplace(clusters, getProteinWidths(), getNumSides());
     const auto publishClusters = [&] {
         if (!recorder) return;
-        auto result = std::make_shared<ClusterTrackingResult>();
-        result->aggregateTimes = clusters.aggregateTimes;
+        auto result = makeClusterResult(clusters);
         recorder->mergeInto(*result);
         ClusterWashoutRecorder::finalize(*result);
         clusterResults_ = std::move(result);
@@ -425,8 +433,7 @@ void MultiTFMarkovChain::parallelOffBindingTest(float onBindingTime, int iterati
     std::vector<Worker> workers(workerCount);
     const auto publishClusters = [&] {
         if (!clusters.enabled) return;
-        auto result = std::make_shared<ClusterTrackingResult>();
-        result->aggregateTimes = clusters.aggregateTimes;
+        auto result = makeClusterResult(clusters);
         for (auto& worker : workers) {
             if (worker.recorder) worker.recorder->mergeInto(*result);
         }
@@ -600,6 +607,13 @@ void MultiTFMarkovChain::requireTrajectory() const {
     if (history_->occupancy.empty()) {
         throw std::logic_error("No full trajectory was recorded for this run.");
     }
+}
+
+std::vector<PhysicalCluster> MultiTFMarkovChain::detectClusters() const {
+    std::vector<State> sites;
+    sites.reserve(length_);
+    for (const auto& site : currentChain_) sites.push_back(site->getCurrentState());
+    return ClusterDetector::detect(sites, getProteinWidths(), getNumSides());
 }
 
 std::vector<int> MultiTFMarkovChain::getCurrentState() const {

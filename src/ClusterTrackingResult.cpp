@@ -36,16 +36,21 @@ std::vector<std::pair<double, int>> ClusterWashoutIteration::survivalTrajectory(
         return item.id == clusterId;
     });
     if (cluster == clusters.end()) throw std::out_of_range("Initial cluster ID was not selected.");
+    return survivalTrajectory(*cluster);
+}
 
+std::vector<std::pair<double, int>> ClusterWashoutIteration::survivalTrajectory(const InitialCluster& cluster) const {
+    if (retention != ClusterRetention::DETAILED)
+        throw std::logic_error("Constituent dissociations were not retained for this iteration.");
     std::vector<double> departed;
-    departed.reserve(cluster->moleculeIds.size());
-    for (int id : cluster->moleculeIds) {
+    departed.reserve(cluster.moleculeIds.size());
+    for (int id : cluster.moleculeIds) {
         if (const auto time = molecules.at(id).dissociationTime) departed.push_back(*time);
     }
     std::sort(departed.begin(), departed.end());
     std::vector<std::pair<double, int>> result;
     result.reserve(departed.size() + 1);
-    int survivors = cluster->size();
+    int survivors = cluster.size();
     result.emplace_back(0, survivors);
     for (double time : departed) result.emplace_back(time, --survivors);
     return result;

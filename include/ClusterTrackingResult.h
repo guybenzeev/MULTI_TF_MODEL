@@ -64,6 +64,7 @@ struct ClusterWashoutIteration {
 
     /** Reconstruct one detailed trajectory as (washout-relative time, survivors). */
     std::vector<std::pair<double, int>> survivalTrajectory(int clusterId) const;
+    std::vector<std::pair<double, int>> survivalTrajectory(const InitialCluster& cluster) const;
 };
 
 /** Pooled sufficient statistics for selected initial clusters of one size. */
@@ -77,6 +78,10 @@ struct ClusterSizeAggregate {
 };
 
 struct ClusterTrackingResult {
+    ClusterRetention retention = ClusterRetention::DETAILED;
+    std::optional<int> detailedIterations;
+    bool initialSizeDistributionRecorded = false;
+    bool physicalSamplingEnabled = false;
     std::size_t observedIterations = 0;
     std::size_t physicalDetections = 0;
     std::size_t localEdits = 0;

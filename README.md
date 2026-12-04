@@ -403,3 +403,138 @@ TSAN_OPTIONS=halt_on_error=1 make CXX=g++-16 BUILD_DIR=/tmp/multitf-tsan \
   LDFLAGS="-fsanitize=thread $tsan_lib_dir/libclang_rt.tsan_osx_dynamic.dylib -Wl,-rpath,$tsan_lib_dir" \
   test-cluster-phase2
 ```
+
+## Phase 3 cluster analysis
+
+A physical cluster is a maximal contiguous group of occupied DNA sites.
+Its size counts protein heads, so a wide protein contributes one molecule.
+An initial cluster is that physical group at the instant new binding is
+disabled. The tracker follows its original molecules through slides and
+binding-state transitions. The cluster goes extinct when its last original
+molecule dissociates. Physical samples describe the groups present at their
+sampling times independently of those original identities.
+
+`MultiTFMarkovChain::detectClusters()` inspects the current configuration
+with the existing detector. `ClusterStatistics` accepts the immutable
+snapshot from `getClusterTrackingResults()`. It offers filtered cursors,
+lookup by iteration and cluster ID, extinction and protein observations,
+grouped statistics, washout curves, and extinction survival curves.
+`ClusterView` holds the snapshot and resolves individual metadata and
+constituent records. The production cycle still performs its initial search
+at washout and updates local identities throughout the cycle. Additional
+physical scans only occur when requested sampling needs a fresh configuration.
+
+### Python workflow
+
+```python
+import numpy as np
+import multitf as tf
+from Visualize_Cluster_Trajectory import Visualize_Cluster_Trajectory
+
+grid = np.linspace(0, 20, 101)
+topology = tf.SingleStrandTopo([tf.CoopTF(w=3, bind_s_rate=None)])
+sequence = np.full(32, 0.01, dtype=np.float32)
+sequence[[5, 12, 20]] = 1
+chain = tf.MultiTFMarkovChain(len(sequence), topology, sequence=sequence)
+chain.set_seed(42)
+config = tf.ClusterTrackingConfig(
+    enabled=True, cluster_sizes=[1, 2, 3, 4],
+    retention=tf.ClusterRetention.AGGREGATE_ONLY, detailed_iterations=5,
+    record_initial_size_distribution=True, aggregate_times=grid,
+)
+chain.parallel_off_binding_test(3, 60, 4, tf.RecordingMode.WASHOUT_ONLY,
+                                cluster_tracking=config)
+results = chain.get_cluster_tracking_results()
+for cluster in results.get_clusters(tf.ClusterFilter(initial_size=2)):
+    print(cluster.iteration_id, cluster.get_protein_dissociation_times())
+Visualize_Cluster_Trajectory(results).plot_mean_washout()
+```
+
+The serial method takes the same `cluster_tracking` keyword. Standalone
+`chain.detect_clusters()` returns physical cluster records. The
+`cluster_washout_test()` diagnostic keeps its original API. See
+[the demonstration notebook](python/notebooks/cluster_washout_analysis.ipynb)
+for serial and parallel workflows, composition comparisons, plots, and
+retention examples.
+
+`get_clusters()` and `get_trajectories()` return lazy iterators over
+retained records. Ask a cluster view for `get_proteins()`,
+`get_protein_dissociation_times()`, or `get_trajectory()` on demand.
+`ClusterFilter` can select an initial size, iteration ID, exact number of
+specifically bound molecules, and exact counts for specified protein types.
+Filters combine by intersection. To select a specific-bound fraction, match
+both size and specific count. A specifically bound molecule describes a
+binding state. This analysis keeps DNA sequence annotations out of the
+result snapshot, so site presence is unavailable as a grouping variable.
+
+`get_statistics()`, `get_extinction_observations()`,
+`get_protein_observations()`, `get_washout_times()`,
+`get_mean_washout_curves()`, and `get_survival_curves()` support a scope.
+The default `ALL` uses the full population and raises when an analysis needs
+missing records. `RETAINED` analyzes retained individual cluster records.
+`DETAILED` selects detailed records, including a configured prefix. Columns
+preserve logical iteration IDs for dependence-aware resampling. A cluster
+or protein without an observed departure has `None` for its departure time
+(`NaN` in the per-cluster float array). In bulk observation columns, its
+time represents the end of follow-up and its completion flag is false.
+A valid filter can produce an empty group. Requests for unavailable data
+raise an error, and unavailable statistics within a group return `None`.
+
+### Estimators and available data
+
+- Washout curves average surviving original protein counts across clusters
+  of the same initial size. Normalized curves divide by initial size. A known
+  completed cohort contributes zero after extinction. A censored cohort
+  contributes through its last observation and then leaves the denominator.
+  The returned counts provide that denominator on the grid. This
+  available-case curve describes observed cohorts at each time and can be
+  biased if follow-up is informative. It can increase when cohorts are censored.
+- Extinction survival estimates the probability that at least one original
+  molecule remains. Individual observations use Kaplan–Meier with
+  right-censoring, evaluating failures before censoring at tied times.
+  Curves are right-continuous. Individual curve counts are the risk set just
+  before the evaluation time. Times beyond follow-up are undefined unless
+  survival has reached zero. Population interpretation assumes independent
+  censoring. Means and medians that the curve cannot identify return `None`.
+  A requested restricted mean integrates the curve to the supplied horizon
+  when that horizon is supported. Completed-case means are labeled separately.
+  Sample variance and standard deviation require at least two fully observed
+  extinctions with no censored observations in the group.
+- Point estimates weight clusters equally. The optional plotting bootstrap
+  resamples whole contributing iterations for fully observed groups. It
+  provides intervals only with at least two contributing iterations.
+- Physical sampling reports currently occupied group sizes and composition.
+  `physical_cluster_statistics()` averages over the iterations observed
+  at each exact sampling time. It reports per-size abundance, mean count,
+  mean size across iterations, and the maximum recorded size. The pooled
+  initial size distribution describes **all physical clusters at washout
+  start**, before the configured tracking size filter.
+
+| Retention | Supported population analysis |
+|---|---|
+| `DETAILED` | Individual constituent records, arbitrary-grid washout curves, and individual extinction statistics and survival curves. |
+| `WASHOUT_TIMES_ONLY` | Individual extinction observations and survival statistics. Protein washout curves use configured grid points. |
+| `AGGREGATE_ONLY` | Pooled counts, completed-time means, unrestricted means for fully observed cohorts, and protein washout on configured grid points. Fully observed singleton extinction survival equals singleton washout on that grid. The pooled singleton path has no exact risk-set counts. |
+| Detailed prefix plus aggregate | Full population pooled analysis and explicit detailed-prefix individual analysis. |
+
+Initial size distributions and physical samples require their respective
+recording options. Aggregate-only results cannot provide retrospective
+histograms, arbitrary time grids, sample variances, quantiles, or exact
+Kaplan–Meier curves. Exact analyses over individually retained observations
+can be restricted to a size or composition before materializing columns.
+
+Python snapshot retrieval shares the native result in O(1) time and memory.
+Individual lookups retain shared ownership of the native records; native
+snapshots remain valid after reruns or chain deletion. Numeric output columns
+use NumPy buffers. For an arbitrary grid with B observed constituent records
+and G times, native protein washout accumulation uses O(B log G) departure
+binning plus output-sized counters, without building a grid for each cluster.
+Kaplan–Meier sorts per-size extinction and censoring observations, using
+O(C log C) time and O(C) working space for C selected clusters. Aggregate
+retrieval and grid analysis use space proportional to retained sizes and
+grid points. Run the representative native and Python memory benchmarks with:
+
+```sh
+python3 tests/run_cluster_phase2_benchmark.py
+PYTHONPATH=build:python python3 tests/benchmark_python_cluster_results.py
+```

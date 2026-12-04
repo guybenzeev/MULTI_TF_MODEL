@@ -1,4 +1,5 @@
 #include "CoopTF.h"
+#include "ClusterStatistics.h"
 #include "MultiTFMarkovChain.h"
 #include "SingleStrandTopo.h"
 #include "TrajectoryAnalysis.h"
@@ -231,6 +232,8 @@ std::vector<int> expandedState(const MultiTFMarkovChain& chain, std::vector<int>
 }
 }
 
+void bindClusterAnalysis(py::module_& module);
+
 PYBIND11_MODULE(multitf, module) {
     module.doc() = "Native Multi-TF simulation and trajectory analysis";
     PYBIND11_NUMPY_DTYPE_EX(BindingSample, switchTime, "switch_time", index, "index",
@@ -252,6 +255,7 @@ PYBIND11_MODULE(multitf, module) {
         .value("FREE", StateType::FREE)
         .value("BOUND_NS", StateType::BOUND_NS)
         .value("BOUND_S", StateType::BOUND_S);
+    bindClusterAnalysis(module);
     module.def("encode_state", [](StateType state, int protein, int side, int sides, int proteins) {
         const int id = State{state, side, protein}.getStateID(sides, proteins);
         if (id < 0) throw std::invalid_argument("Invalid state for this topology.");
@@ -304,22 +308,34 @@ PYBIND11_MODULE(multitf, module) {
             self.withChain([&](auto& chain) { chain.runSimulation(time); });
         }, "run_time"_a, "Record a new trajectory from the current configuration.")
         .def("run_off_binding_test", [](PythonChain& self, float time, int iterations,
-                                      RecordingMode mode, std::optional<int> full) {
+                                      RecordingMode mode, std::optional<int> full, ClusterTrackingConfig clusters) {
             return durationArray(self.withChain([&](auto& chain) {
-                chain.runOffBindingTest(time, iterations, mode, full);
+                chain.runOffBindingTest(time, iterations, mode, full, clusters);
                 return chain.getWashoutDurations();
             }));
         }, "on_binding_time"_a, "iterations"_a, "recording_mode"_a = RecordingMode::FULL_TRAJECTORY,
-           "num_full_trajectories"_a = py::none(), "Run washout cycles serially and return all durations.")
+           "num_full_trajectories"_a = py::none(), "cluster_tracking"_a = ClusterTrackingConfig{},
+           "Run washout cycles serially and return all durations.")
         .def("parallel_off_binding_test", [](PythonChain& self, float time, int iterations, int threads,
-                                           RecordingMode mode, std::optional<int> full) {
+                                           RecordingMode mode, std::optional<int> full, ClusterTrackingConfig clusters) {
             return durationArray(self.withChain([&](auto& chain) {
-                chain.parallelOffBindingTest(time, iterations, threads, mode, full);
+                chain.parallelOffBindingTest(time, iterations, threads, mode, full, clusters);
                 return chain.getWashoutDurations();
             }));
         }, "on_binding_time"_a, "iterations"_a, "num_threads"_a,
            "recording_mode"_a = RecordingMode::FULL_TRAJECTORY, "num_full_trajectories"_a = py::none(),
+           "cluster_tracking"_a = ClusterTrackingConfig{},
            "Run independent cycles in OpenMP and return all durations in logical iteration order.")
+        .def("get_cluster_tracking_results", [](PythonChain& self) -> std::optional<ClusterStatistics> {
+            auto result = self.withChain([](const auto& chain) { return chain.getClusterTrackingResults(); });
+            if (!result) return {};
+            return ClusterStatistics(std::move(result));
+        })
+        .def("detect_clusters", [](PythonChain& self) {
+            return self.withChain([](const auto& chain) { return chain.detectClusters(); });
+        })
+        .def("get_num_applied_events", chainValue(&MultiTFMarkovChain::getNumAppliedEvents))
+        .def("get_num_washout_workers", chainValue(&MultiTFMarkovChain::getNumWashoutWorkers))
         .def("cluster_washout_test", [](PythonChain& self, float time, std::optional<int> maxEvents,
                                       std::optional<std::variant<int, std::vector<int>>> sizes, bool verbose,
                                       std::optional<int> minimum, std::optional<int> maximum) {

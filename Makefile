@@ -41,10 +41,14 @@ $(BUILD_DIR)/cluster-tracking-test: tests/cluster_tracking.cpp $(SOURCES) $(HEAD
 $(BUILD_DIR)/cluster-washout-production-test: tests/cluster_washout_production.cpp $(SOURCES) $(HEADERS) | $(BUILD_DIR)
 	$(CXX) $(CPPFLAGS) -Iinclude $(CXXFLAGS) -std=c++17 $(OPENMP_CXXFLAGS) $(filter %.cpp,$^) $(LDFLAGS) $(OPENMP_LDLIBS) $(LDLIBS) -o $@
 
-test: $(BUILD_DIR)/parallel-off-binding-test $(BUILD_DIR)/cluster-tracking-test $(BUILD_DIR)/cluster-washout-production-test
+$(BUILD_DIR)/cluster-statistics-test: tests/cluster_statistics.cpp $(SOURCES) $(HEADERS) | $(BUILD_DIR)
+	$(CXX) $(CPPFLAGS) -Iinclude $(CXXFLAGS) -std=c++17 $(OPENMP_CXXFLAGS) $(filter %.cpp,$^) $(LDFLAGS) $(OPENMP_LDLIBS) $(LDLIBS) -o $@
+
+test: $(BUILD_DIR)/parallel-off-binding-test $(BUILD_DIR)/cluster-tracking-test $(BUILD_DIR)/cluster-washout-production-test $(BUILD_DIR)/cluster-statistics-test
 	cd $(BUILD_DIR) && ./parallel-off-binding-test
 	$(BUILD_DIR)/cluster-tracking-test
 	$(BUILD_DIR)/cluster-washout-production-test
+	$(BUILD_DIR)/cluster-statistics-test
 
 benchmark: $(BUILD_DIR)/parallel-off-binding-test
 	$(BUILD_DIR)/parallel-off-binding-test --benchmark
@@ -65,7 +69,7 @@ PYTHON_SUFFIX := $(shell $(PYTHON) -c 'import sysconfig; print(sysconfig.get_con
 
 python: $(BUILD_DIR)/multitf$(PYTHON_SUFFIX)
 
-$(BUILD_DIR)/multitf$(PYTHON_SUFFIX): bindings/bindings.cpp $(SOURCES) $(HEADERS) | $(BUILD_DIR)
+$(BUILD_DIR)/multitf$(PYTHON_SUFFIX): $(wildcard bindings/*.cpp) $(SOURCES) $(HEADERS) | $(BUILD_DIR)
 	@$(PYTHON) -m pybind11 --includes >/dev/null || { echo "Install pybind11 for $(PYTHON) before building."; exit 1; }
 	$(CXX) $(CPPFLAGS) -Iinclude $(CXXFLAGS) -std=c++17 -fPIC -shared $(OPENMP_CXXFLAGS) \
 		$$($(PYTHON) -m pybind11 --includes) $(filter %.cpp,$^) $(LDFLAGS) \
@@ -77,6 +81,6 @@ endif
 
 clean:
 	$(RM) "$(BUILD_DIR)/multitf-model" "$(BUILD_DIR)/parallel-off-binding-test" \
-		"$(BUILD_DIR)/cluster-tracking-test" "$(BUILD_DIR)/cluster-washout-production-test" \
+		"$(BUILD_DIR)/cluster-tracking-test" "$(BUILD_DIR)/cluster-washout-production-test" "$(BUILD_DIR)/cluster-statistics-test" \
 		"$(BUILD_DIR)/benchmark-cluster-washout" "$(BUILD_DIR)/cluster-phase2-validation" \
 		"$(BUILD_DIR)"/multitf*.so

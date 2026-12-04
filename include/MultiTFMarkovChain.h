@@ -135,6 +135,7 @@ public:
     std::vector<int> getProteinWidths() const;
     const std::vector<int>& getInitialState() const { requireTrajectory(); return history_->initialState; }
     std::vector<int> getCurrentState() const;
+    std::vector<PhysicalCluster> detectClusters() const;
     const std::vector<PastEvent>& getEvents() const { requireTrajectory(); return history_->events; }
     const std::vector<double>& getEventTimes() const { requireTrajectory(); return history_->times; }
     const std::vector<int>& getOccupancy() const { requireTrajectory(); return history_->occupancy; }
