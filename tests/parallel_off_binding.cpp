@@ -115,7 +115,39 @@ double checkTrajectory(const MultiTFMarkovChain& chain, int iterations,
 }
 
 void testSequenceRates() {
+    const auto defaults = CoopTF().getParameters();
+    assert(defaults.bindNsRate == 0.1 && defaults.unbindNsRate == 1.0);
+    assert(!defaults.bindSRate && defaults.unbindSRate == 0.1);
+    assert(defaults.slideRate == 2.0 && defaults.switchRate == 0.1);
+    assert(defaults.thetaB == 1.0 && defaults.thetaS == 0.5 && defaults.w == 1.0);
+    assert(defaults.width == 1 && defaults.interactionRadius == 2);
+    const CoopTFParameters settings{0.7, 0.3, 0.9, 0.6, 0.4, 0.2, 0.45, 0.55, 4.0, 3, 4};
+    std::vector<std::unique_ptr<Protein>> models;
+    models.push_back(std::make_unique<CoopTF>(settings));
+    SingleStrandTopo configured(std::move(models));
+    auto copied = configured.clone();
+    const auto& config = dynamic_cast<const CoopTF&>(*copied->getProteinForSubChain(0)).getParameters();
+    assert(config.bindNsRate == settings.bindNsRate && config.unbindNsRate == settings.unbindNsRate);
+    assert(config.bindSRate == settings.bindSRate && config.unbindSRate == settings.unbindSRate);
+    assert(config.slideRate == settings.slideRate && config.switchRate == settings.switchRate);
+    assert(config.thetaB == settings.thetaB && config.thetaS == settings.thetaS && config.w == settings.w);
+    assert(config.width == settings.width && config.interactionRadius == settings.interactionRadius);
+    for (int id = 0; id <= 12; ++id) {
+        assert(State::fromStateID(id, 2, 3).getStateID(2, 3) == id);
+    }
+
     auto topology = makeTopology<CoopTF>();
+    const auto* defaultProtein = topology.getProteinForSubChain(0);
+    const State nonspecific{StateType::BOUND_NS, 1, 1};
+    std::vector<std::unique_ptr<SubChain>> sites;
+    sites.push_back(std::make_unique<SubChain>(topology, 0, nonspecific));
+    sites.push_back(std::make_unique<SubChain>(topology, 1));
+    const std::vector<float> uniform{0.01f, 0.01f};
+    assert(defaultProtein->computeRate({}, {EditType::BIND_NS, 1, 1}, sites, 1, uniform) == 0.1);
+    assert(defaultProtein->computeRate(nonspecific, {EditType::UNBIND_NS, 1, 1}, sites, 0, uniform) == 1.0);
+    assert(defaultProtein->computeRate(nonspecific, {EditType::SLIDE_RIGHT, 1, 1}, sites, 0, uniform) == 2.0);
+    assert(defaultProtein->computeRate(nonspecific, {EditType::SLIDE_LEFT, 1, 1}, sites, 0, uniform) == 0.0);
+
     for (const std::vector<float>& invalid : {std::vector<float>{}, std::vector<float>{0.0f}}) {
         bool threw = false;
         try {
@@ -200,6 +232,23 @@ void test() {
     }
     assert(threw && failingChain.getNumIterations() == 0);
     assert(!failingTopology.getProteinForSubChain(0)->getNoOnBinding());
+
+    std::weak_ptr<const TrajectoryData> previousHistory = chain.getTrajectoryData();
+    auto previousDurations = chain.getWashoutDurations();
+    chain.setSeed(44);
+    chain.parallelOffBindingTest(1, 15, 4, RecordingMode::WASHOUT_ONLY);
+    assert(previousHistory.expired() && previousDurations->size() == samples);
+    const auto summary = chain.getTrajectoryData();
+    assert(summary->events.capacity() == 0 && summary->times.capacity() == 0);
+    assert(summary->initialState.capacity() == 0 && summary->occupancy.capacity() == 0);
+    assert(summary->markers.capacity() == 0 && chain.getNumFullTrajectories() == 0);
+    assert(chain.getNumSimulatedIterations() == 15);
+    auto durations = chain.getWashoutDurations();
+    chain.setSeed(44);
+    chain.parallelOffBindingTest(1, 15, 4, RecordingMode::FULL_TRAJECTORY, 6);
+    assert(chain.getNumFullTrajectories() == 6);
+    assert(chain.getOccupancyMarkers().size() == 12);
+    assert(*durations == *chain.getWashoutDurations());
 }
 
 void benchmark() {

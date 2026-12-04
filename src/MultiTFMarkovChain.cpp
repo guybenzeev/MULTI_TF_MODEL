@@ -1,6 +1,7 @@
 // MultiTFMarkovChain.cpp
 #include "MultiTFMarkovChain.h"
 #include "FenwickTree.h"
+#include "TrajectoryAnalysis.h"
 #include <iostream>
 #include <stdexcept>
 #include <fstream>
@@ -8,10 +9,24 @@
 #include <cmath>
 #include <algorithm>
 #include <exception>
+#include <type_traits>
 
 #ifdef _OPENMP
 #include <omp.h>
 #endif
+
+namespace {
+int fullTrajectoryCount(int iterations, RecordingMode mode, std::optional<int> requested) {
+    if (iterations < 0) throw std::invalid_argument("Iterations must be nonnegative.");
+    if (mode != RecordingMode::FULL_TRAJECTORY && mode != RecordingMode::WASHOUT_ONLY) {
+        throw std::invalid_argument("Invalid recording mode.");
+    }
+    if (requested && (*requested < 0 || *requested > iterations)) {
+        throw std::invalid_argument("num_full_trajectories must be between zero and iterations.");
+    }
+    return requested.value_or(mode == RecordingMode::FULL_TRAJECTORY ? iterations : 0);
+}
+}
 
 double MultiTFMarkovChain::findHoldingTime() {
     if (totalExitRate_ <= 0.0) {
@@ -62,16 +77,8 @@ void MultiTFMarkovChain::updateExitRates(int editHeadIndex, int proteinWidth) {
     const int largestWidth = topo_.getLargestProteinWidth();
     const int largestRadius = topo_.getLargestRadius();
 
-    int bottom = editHeadIndex - largestWidth - largestRadius;
-    int top = editHeadIndex + proteinWidth + largestRadius;
-
-    if (bottom < 0) {
-        bottom = 0;
-    }
-
-    if (top > length_) {
-        top = length_;
-    }
+    const auto bottom = std::max(0LL, static_cast<long long>(editHeadIndex) - largestWidth - largestRadius);
+    const auto top = std::min<long long>(length_, static_cast<long long>(editHeadIndex) + proteinWidth + largestRadius);
 
     for(int i = bottom; i < top; ++i){
         double oldRate = subChainExitRates_[i];
@@ -151,13 +158,14 @@ int MultiTFMarkovChain::countBoundMolecules() const {
 // ---------- Constructors / Destructor ----------
 
 MultiTFMarkovChain::MultiTFMarkovChain(int length, const SubChainTopo& topo, std::vector<float> sequence)
+    : MultiTFMarkovChain(length, topo, std::move(sequence), true) {}
+
+MultiTFMarkovChain::MultiTFMarkovChain(int length, const SubChainTopo& topo,
+                                      std::vector<float> sequence, bool record)
     : topo_(topo),
       length_(length),
       sequence(std::move(sequence)),
-      pastOccupancy_(),
       currentTime_(0),
-      pastEvents_(),
-      pastTimes_(),
       subChainExitRates_(),
       totalExitRate_(0.0),
       rng_(std::random_device{}())
@@ -175,18 +183,20 @@ MultiTFMarkovChain::MultiTFMarkovChain(int length, const SubChainTopo& topo, std
         }
 
         initializeExitRates();
-        pastOccupancy_.push_back(countBoundMolecules());
+        if (record) captureInitialState();
       }
 
 MultiTFMarkovChain::MultiTFMarkovChain(int length, const SubChainTopo& topo,
                                        const std::vector<State>& initialStates, std::vector<float> sequence)
+    : MultiTFMarkovChain(length, topo, initialStates, std::move(sequence), true) {}
+
+MultiTFMarkovChain::MultiTFMarkovChain(int length, const SubChainTopo& topo,
+                                       const std::vector<State>& initialStates, std::vector<float> sequence,
+                                       bool record)
     : topo_(topo),
       length_(length),
       sequence(std::move(sequence)),
-      pastOccupancy_(),
       currentTime_(0),
-      pastEvents_(),
-      pastTimes_(),
       subChainExitRates_(),
       totalExitRate_(0.0),
       rng_(std::random_device{}())
@@ -196,19 +206,34 @@ MultiTFMarkovChain::MultiTFMarkovChain(int length, const SubChainTopo& topo,
             throw std::invalid_argument("Initial chain size does not match specified length.");
         }
 
+        std::vector<int> heads;
+        heads.reserve(length_);
+        for (const auto& state : initialStates) {
+            heads.push_back(state.isOccupied() ? 0 : state.getStateID(getNumSides(), getNumProteins()));
+        }
+        const auto expanded = TrajectoryAnalysis::expandState(heads, getNumSides(), getProteinWidths());
         currentChain_.reserve(length_);
 
         for (int i = 0; i < length_; ++i) {
+            if (initialStates[i].isOccupied() &&
+                (!expanded[i] || (!initialStates[i].isFree() &&
+                                  initialStates[i].getStateID(getNumSides(), getNumProteins()) != expanded[i]))) {
+                throw std::invalid_argument("Initial footprint does not match its protein head.");
+            }
+            auto state = State::fromStateID(expanded[i], getNumSides(), getNumProteins());
+            if (expanded[i] && !heads[i]) state.occupy();
             currentChain_.push_back(
                 std::make_unique<SubChain>(
                     topo_,
                     i,
-                    initialStates[i]
+                    state
                 )
             );
         }
 
         initializeExitRates();
+        currentOccupancy_ = countBoundMolecules();
+        if (record) captureInitialState();
       }
 
 void MultiTFMarkovChain::validateSequence() const {
@@ -234,9 +259,13 @@ MultiTFMarkovChain::~MultiTFMarkovChain() = default;
 // ---------- Public API ----------
 
 void MultiTFMarkovChain::runSimulation(double runTime) {
+    if (!std::isfinite(runTime) || runTime < 0.0) {
+        throw std::invalid_argument("Run time must be finite and nonnegative.");
+    }
     resetTrajectory();
     initializeExitRates();
-    while (currentTime_ < runTime) {
+    observationTime_ = runTime;
+    while (currentTime_ < runTime && totalExitRate_ > 0.0) {
         const double nextEventTime = currentTime_ + findHoldingTime();
         if (nextEventTime > runTime) {
             break;
@@ -246,18 +275,20 @@ void MultiTFMarkovChain::runSimulation(double runTime) {
     }
 }
 
-void MultiTFMarkovChain::runOffBindingTest(float onBindingTime, int iterations) {
+void MultiTFMarkovChain::runOffBindingTest(float onBindingTime, int iterations,
+                                          RecordingMode mode, std::optional<int> numFullTrajectories) {
     if (!std::isfinite(onBindingTime) || onBindingTime < 0.0f) {
         throw std::invalid_argument("On-binding time must be finite and nonnegative.");
     }
-    if (iterations < 0) {
-        throw std::invalid_argument("Number of iterations must be nonnegative.");
-    }
+    const int fullCount = fullTrajectoryCount(iterations, mode, numFullTrajectories);
 
-    resetTrajectory();
+    clearTrajectory();
     offBindingRun_ = true;
     onBindingTime_ = onBindingTime;
+    auto durations = std::make_shared<std::vector<double>>(iterations);
     if (iterations == 0) {
+        if (mode == RecordingMode::FULL_TRAJECTORY && !numFullTrajectories) captureInitialState();
+        washoutDurations_ = std::move(durations);
         return;
     }
     std::vector<bool> originalBindingFlags;
@@ -273,16 +304,18 @@ void MultiTFMarkovChain::runOffBindingTest(float onBindingTime, int iterations) 
     try {
         for (int iteration = 0; iteration < iterations; ++iteration) {
             std::cout << "Off-binding test iteration " << (iteration + 1) << "/" << iterations << "\n";
-            runOffBindingCycle(onBindingTime);
+            (*durations)[iteration] = runOffBindingCycle(onBindingTime, iteration < fullCount);
         }
     } catch (...) {
         restoreBindingFlags();
         throw;
     }
     restoreBindingFlags();
+    washoutDurations_ = std::move(durations);
 }
 
-void MultiTFMarkovChain::runOffBindingCycle(float onBindingTime) {
+double MultiTFMarkovChain::runOffBindingCycle(float onBindingTime, bool record) {
+    if (record && history_->occupancy.empty()) captureInitialState();
     topo_.setNoOnBinding(false);
     initializeExitRates();
     const double bindingEndTime = currentTime_ + onBindingTime;
@@ -292,32 +325,35 @@ void MultiTFMarkovChain::runOffBindingCycle(float onBindingTime) {
             break;
         }
         currentTime_ = nextEventTime;
-        applyNextEvent();
+        applyNextEvent(record);
     }
     currentTime_ = bindingEndTime;
 
     topo_.setNoOnBinding(true);
     initializeExitRates();
-    occupancyMarkers_.push_back({pastTimes_.size(), currentTime_, "binding_off"});
-    while (pastOccupancy_.back() > 0) {
+    if (record) history_->markers.push_back({history_->times.size(), currentTime_, "binding_off"});
+    while (currentOccupancy_ > 0) {
         if (totalExitRate_ <= 0.0) {
             throw std::runtime_error("Cannot empty the chain: bound molecules remain with zero exit rate.");
         }
         currentTime_ += findHoldingTime();
-        applyNextEvent();
+        applyNextEvent(record);
     }
-    occupancyMarkers_.push_back({pastTimes_.size(), currentTime_, "empty"});
+    if (record) history_->markers.push_back({history_->times.size(), currentTime_, "empty"});
+    return currentTime_ - bindingEndTime;
 }
 
-void MultiTFMarkovChain::parallelOffBindingTest(float onBindingTime, int iterations, int numThreads) {
+void MultiTFMarkovChain::parallelOffBindingTest(float onBindingTime, int iterations, int numThreads,
+                                               RecordingMode mode, std::optional<int> numFullTrajectories) {
     if (!std::isfinite(onBindingTime) || onBindingTime < 0.0f) {
         throw std::invalid_argument("On-binding time must be finite and nonnegative.");
     }
-    if (iterations < 0 || numThreads <= 0) {
-        throw std::invalid_argument("Iterations must be nonnegative and threads must be positive.");
+    const int fullCount = fullTrajectoryCount(iterations, mode, numFullTrajectories);
+    if (numThreads <= 0) {
+        throw std::invalid_argument("Threads must be positive.");
     }
     if (iterations == 0) {
-        runOffBindingTest(onBindingTime, 0);
+        runOffBindingTest(onBindingTime, 0, mode, numFullTrajectories);
         return;
     }
 #ifndef _OPENMP
@@ -327,9 +363,13 @@ void MultiTFMarkovChain::parallelOffBindingTest(float onBindingTime, int iterati
         std::unique_ptr<SubChainTopo> topology;
         std::unique_ptr<MultiTFMarkovChain> chain;
         std::exception_ptr error;
+        std::size_t eventOffset = 0;
+        double timeOffset = 0;
     };
 
-    const bool nonemptyStart = countBoundMolecules() > 0;
+    clearTrajectory(); // Release an unshared previous history before allocating worker buffers.
+    auto durations = std::make_shared<std::vector<double>>(iterations);
+    const bool nonemptyStart = currentOccupancy_ > 0;
     const int firstParallelIteration = nonemptyStart ? 1 : 0;
     const int workerCount = std::min(numThreads, std::max(1, iterations - firstParallelIteration));
     std::vector<Worker> workers(workerCount);
@@ -348,19 +388,18 @@ void MultiTFMarkovChain::parallelOffBindingTest(float onBindingTime, int iterati
             for (const auto& subChain : currentChain_) {
                 initialStates.push_back(subChain->getCurrentState());
             }
-            worker.chain = std::make_unique<MultiTFMarkovChain>(length_, *worker.topology, initialStates, sequence);
+            worker.chain.reset(new MultiTFMarkovChain(length_, *worker.topology, initialStates, sequence, false));
             worker.chain->rng_ = rng_;
         } else {
-            worker.chain = std::make_unique<MultiTFMarkovChain>(length_, *worker.topology, sequence);
+            worker.chain.reset(new MultiTFMarkovChain(length_, *worker.topology, sequence, false));
             std::seed_seq seed{seedWord1, seedWord2, static_cast<std::mt19937::result_type>(id)};
             worker.chain->rng_.seed(seed);
         }
-        worker.chain->resetTrajectory();
     };
 
     if (nonemptyStart) {
         initializeWorker(0);
-        workers[0].chain->runOffBindingCycle(onBindingTime);
+        (*durations)[0] = workers[0].chain->runOffBindingCycle(onBindingTime, fullCount > 0);
     }
 
     if (firstParallelIteration < iterations) {
@@ -379,11 +418,12 @@ void MultiTFMarkovChain::parallelOffBindingTest(float onBindingTime, int iterati
             }
 
             auto& worker = workers[omp_get_thread_num()];
-            #pragma omp for schedule(dynamic, 1)
+            // Contiguous fixed blocks preserve logical order and RNG assignments across modes.
+            #pragma omp for schedule(static)
             for (int iteration = firstParallelIteration; iteration < iterations; ++iteration) {
                 if (!worker.error) {
                     try {
-                        worker.chain->runOffBindingCycle(onBindingTime);
+                        (*durations)[iteration] = worker.chain->runOffBindingCycle(onBindingTime, iteration < fullCount);
                     } catch (...) {
                         worker.error = std::current_exception();
                     }
@@ -393,71 +433,115 @@ void MultiTFMarkovChain::parallelOffBindingTest(float onBindingTime, int iterati
     }
 
     std::size_t eventCount = 0;
-    std::size_t markerCount = 0;
-    for (const auto& worker : workers) {
+    double totalTime = 0;
+    for (auto& worker : workers) {
         if (worker.error) {
             std::rethrow_exception(worker.error);
         }
         if (worker.chain) {
-            eventCount += worker.chain->pastEvents_.size();
-            markerCount += worker.chain->occupancyMarkers_.size();
+            worker.eventOffset = eventCount;
+            worker.timeOffset = totalTime;
+            eventCount += worker.chain->history_->events.size();
+            totalTime += worker.chain->currentTime_;
         }
     }
 
     auto& merged = *workers.front().chain;
-    merged.pastEvents_.reserve(eventCount);
-    merged.pastTimes_.reserve(eventCount);
-    merged.pastOccupancy_.reserve(eventCount + 1);
-    merged.occupancyMarkers_.reserve(markerCount);
-    for (int id = 1; id < workerCount; ++id) {
-        auto& worker = workers[id];
-        if (!worker.chain) {
-            continue;
-        }
-        const auto& chunk = *worker.chain;
-        const auto eventOffset = merged.pastEvents_.size();
-        const double timeOffset = merged.currentTime_;
-        merged.pastEvents_.insert(merged.pastEvents_.end(), chunk.pastEvents_.begin(), chunk.pastEvents_.end());
-        for (double time : chunk.pastTimes_) {
-            merged.pastTimes_.push_back(timeOffset + time);
-        }
-        merged.pastOccupancy_.insert(merged.pastOccupancy_.end(),
-                                    chunk.pastOccupancy_.begin() + 1, chunk.pastOccupancy_.end());
-        for (auto marker : chunk.occupancyMarkers_) {
-            marker.eventCount += eventOffset;
-            marker.time += timeOffset;
-            merged.occupancyMarkers_.push_back(marker);
-        }
-        merged.currentTime_ += chunk.currentTime_;
-        worker.chain.reset();
+    if (fullCount > 0) {
+        // Flatten one column at a time and release its source buffers immediately.
+        // A prefix contained in worker 0 requires no copies.
+        const auto mergeColumn = [&](auto member, std::size_t size, auto append) {
+            auto& destination = merged.history_.get()->*member;
+            destination.reserve(size);
+            for (int id = 1; id < workerCount; ++id) {
+                auto& worker = workers[id];
+                if (!worker.chain) continue;
+                auto& source = worker.chain->history_.get()->*member;
+                if (!source.empty()) {
+                    append(destination, source, worker);
+                    using Column = std::decay_t<decltype(source)>;
+                    Column{}.swap(source);
+                }
+            }
+        };
+        mergeColumn(&TrajectoryData::events, eventCount, [](auto& dst, auto& src, const Worker&) {
+            dst.insert(dst.end(), src.begin(), src.end());
+        });
+        mergeColumn(&TrajectoryData::times, eventCount, [](auto& dst, auto& src, const Worker& worker) {
+            for (double time : src) dst.push_back(worker.timeOffset + time);
+        });
+        mergeColumn(&TrajectoryData::occupancy, eventCount + 1, [](auto& dst, auto& src, const Worker&) {
+            dst.insert(dst.end(), src.begin() + 1, src.end());
+        });
+        mergeColumn(&TrajectoryData::markers, static_cast<std::size_t>(fullCount) * 2,
+                    [](auto& dst, auto& src, const Worker& worker) {
+            for (auto marker : src) {
+                marker.eventCount += worker.eventOffset;
+                marker.time += worker.timeOffset;
+                dst.push_back(marker);
+            }
+        });
     }
 
     for (int i = 0; i < length_; ++i) {
         currentChain_[i]->currentState = merged.currentChain_[i]->getCurrentState();
     }
     rng_ = merged.rng_;
-    pastEvents_.swap(merged.pastEvents_);
-    pastTimes_.swap(merged.pastTimes_);
-    pastOccupancy_.swap(merged.pastOccupancy_);
-    occupancyMarkers_.swap(merged.occupancyMarkers_);
-    currentTime_ = merged.currentTime_;
+    history_.swap(merged.history_);
+    currentTime_ = totalTime;
+    currentOccupancy_ = merged.currentOccupancy_;
+    washoutDurations_ = std::move(durations);
     offBindingRun_ = true;
     onBindingTime_ = onBindingTime;
 #endif
 }
 
 void MultiTFMarkovChain::resetTrajectory() {
-    pastEvents_.clear();
-    pastTimes_.clear();
-    pastOccupancy_.clear();
-    pastOccupancy_.push_back(countBoundMolecules());
-    occupancyMarkers_.clear();
-    offBindingRun_ = false;
+    clearTrajectory();
+    captureInitialState();
+}
 
+void MultiTFMarkovChain::clearTrajectory() {
+    history_ = std::make_shared<TrajectoryData>();
+    washoutDurations_.reset();
+    currentOccupancy_ = countBoundMolecules();
+    offBindingRun_ = false;
+    onBindingTime_ = 0.0;
+    observationTime_ = 0.0;
     currentTime_ = 0;
 }
 
-void MultiTFMarkovChain::applyNextEvent() {
+void MultiTFMarkovChain::captureInitialState() {
+    history_->initialState = getCurrentState();
+    history_->occupancy.push_back(currentOccupancy_);
+}
+
+void MultiTFMarkovChain::requireTrajectory() const {
+    if (history_->occupancy.empty()) {
+        throw std::logic_error("No full trajectory was recorded for this run.");
+    }
+}
+
+std::vector<int> MultiTFMarkovChain::getCurrentState() const {
+    std::vector<int> result;
+    result.reserve(length_);
+    const int sides = getNumSides();
+    const int proteins = getNumProteins();
+    for (const auto& site : currentChain_) {
+        const auto& state = site->getCurrentState();
+        result.push_back(state.isOccupied() ? 0 : state.getStateID(sides, proteins));
+    }
+    return result;
+}
+
+std::vector<int> MultiTFMarkovChain::getProteinWidths() const {
+    std::vector<int> widths;
+    widths.reserve(getNumProteins());
+    for (int i = 0; i < getNumProteins(); ++i) widths.push_back(topo_.getProteinWidth(i));
+    return widths;
+}
+
+void MultiTFMarkovChain::applyNextEvent(bool record) {
     std::uniform_real_distribution<double> dist(0.0, totalExitRate_);
     double threshold = dist(rng_);
     selectedSubChainIndex_ = selectSubChainFromTree(threshold);
@@ -469,19 +553,21 @@ void MultiTFMarkovChain::applyNextEvent() {
     applyEdit(nextEdit);
     updateExitRates(selectedSubChainIndex_, topo_.getProteinWidth(nextEdit.protein - 1));
 
-    pastTimes_.push_back(currentTime_);
-    pastEvents_.push_back(PastEvent{selectedSubChainIndex_, nextEdit});
-
-    int occupancy = pastOccupancy_.back();
     if (nextEdit.type == EditType::BIND_NS) {
-        ++occupancy;
+        ++currentOccupancy_;
     } else if (nextEdit.type == EditType::UNBIND_NS) {
-        --occupancy;
+        --currentOccupancy_;
     }
-    pastOccupancy_.push_back(occupancy);
+    if (record) {
+        history_->times.push_back(currentTime_);
+        history_->events.push_back(PastEvent{selectedSubChainIndex_, nextEdit});
+        history_->occupancy.push_back(currentOccupancy_);
+    }
 }
 
 void MultiTFMarkovChain::writeToCSV(const std::string& filename, double runTime) const {
+    requireTrajectory();
+    if (getNumFullTrajectories() < getNumSimulatedIterations()) runTime = getRecordedRuntime();
     std::ofstream out(filename);
 
     if (!out) {
@@ -493,10 +579,10 @@ void MultiTFMarkovChain::writeToCSV(const std::string& filename, double runTime)
    out << "time,index,edit,protein,side,length=" << length_
     << ",num_sides=" << topo_.getNumSides() << ",num_proteins=" << topo_.getNumProteins() << ",runTime=" << runTime << "\n";
 
-    for (size_t i = 0; i < pastTimes_.size(); ++i) {
-        const auto& ev = pastEvents_[i];
+    for (size_t i = 0; i < history_->times.size(); ++i) {
+        const auto& ev = history_->events[i];
 
-        out << std::fixed << std::setprecision(10) << pastTimes_[i] << ","
+        out << std::fixed << std::setprecision(10) << history_->times[i] << ","
             << ev.index << ","
             //<< static_cast<int>(ev.edit.type) << ","
             << ev.edit.typeAsString() << ","
@@ -511,6 +597,7 @@ void MultiTFMarkovChain::writeToCSV(const std::string& filename, double runTime)
 }
 
 void MultiTFMarkovChain::exportOccupancy(const std::string& filename) const {
+    requireTrajectory();
     std::ofstream out(filename);
 
     if (!out) {
@@ -523,12 +610,12 @@ void MultiTFMarkovChain::exportOccupancy(const std::string& filename) const {
     }
     out << "\n";
 
-    auto marker = occupancyMarkers_.begin();
-    for (std::size_t i = 0; i < pastOccupancy_.size(); ++i) {
-        const double time = i == 0 ? 0.0 : pastTimes_[i - 1];
-        out << time << "," << pastOccupancy_[i] << ",\n";
-        while (marker != occupancyMarkers_.end() && marker->eventCount == i) {
-            out << marker->time << "," << pastOccupancy_[i] << "," << marker->phase << "\n";
+    auto marker = history_->markers.begin();
+    for (std::size_t i = 0; i < history_->occupancy.size(); ++i) {
+        const double time = i == 0 ? 0.0 : history_->times[i - 1];
+        out << time << "," << history_->occupancy[i] << ",\n";
+        while (marker != history_->markers.end() && marker->eventCount == i) {
+            out << marker->time << "," << history_->occupancy[i] << "," << marker->phase << "\n";
             ++marker;
         }
     }

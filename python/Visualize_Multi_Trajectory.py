@@ -19,6 +19,7 @@ class Visualize_Multi_Trajectory:
 
     def __init__(self, trajectory):
         self.trajectory = trajectory
+        self._native = trajectory if hasattr(trajectory, "get_state_matrix") else None
         self._occupancy_path = None
         self._chain_length = None
         self.on_binding_time = None
@@ -80,6 +81,29 @@ class Visualize_Multi_Trajectory:
         Select a zero-based off-binding iteration with `iteration`.
         The plot keeps the original trajectory timestamps.
         """
+        if self._native is not None:
+            times, fractions = self._native.get_occupancy_fraction(iteration)
+            if iteration is None and times[-1] < self._native.get_recorded_runtime():
+                times = np.append(times, self._native.get_recorded_runtime())
+                fractions = np.append(fractions, fractions[-1])
+        else:
+            times, fractions = self._legacy_occupancy_fraction(initial_occupancy, iteration)
+
+        fig, ax = plt.subplots()
+        ax.step(times, fractions, where="post", marker="o" if len(times) == 1 else None)
+        ax.set_xlabel("Time (s)")
+        ax.set_ylabel("Bound fraction")
+        title = "Protein occupancy"
+        if iteration is not None:
+            title += f" (iteration {iteration})"
+        ax.set_title(title)
+        ax.set_ylim(bottom=0)
+        fig.tight_layout()
+        if show:
+            plt.show()
+        return fig, ax
+
+    def _legacy_occupancy_fraction(self, initial_occupancy, iteration):
         if self._occupancy_path is not None:
             chain_length = self._chain_length
             rows = self._occupancy_rows()
@@ -130,21 +154,7 @@ class Visualize_Multi_Trajectory:
 
         if chain_length is None or chain_length <= 0:
             raise ValueError("A positive chain length is required to plot bound fraction")
-
-        fig, ax = plt.subplots()
-        fractions = np.asarray(counts, dtype=float) / chain_length
-        ax.step(times, fractions, where="post", marker="o" if len(times) == 1 else None)
-        ax.set_xlabel("Time (s)")
-        ax.set_ylabel("Bound fraction")
-        title = "Protein occupancy"
-        if iteration is not None:
-            title += f" (iteration {iteration})"
-        ax.set_title(title)
-        ax.set_ylim(bottom=0)
-        fig.tight_layout()
-        if show:
-            plt.show()
-        return fig, ax
+        return times, np.asarray(counts, dtype=float) / chain_length
 
     def _off_binding_cycles(self):
         """Yield inclusive sample bounds and elapsed off-binding time per cycle."""
@@ -167,6 +177,8 @@ class Visualize_Multi_Trajectory:
 
     def off_binding_empty_times(self):
         """Return elapsed times from binding-off to empty, in cycle order."""
+        if self._native is not None:
+            return self._native.get_off_binding_empty_times()
         return np.fromiter((duration for _, _, duration in self._off_binding_cycles()), dtype=float)
 
     def plot_off_binding_empty_times(
@@ -177,11 +189,14 @@ class Visualize_Multi_Trajectory:
         filename="off_binding_empty_times.png",
         *,
         show=True,
+        x_lim=None,
+        y_lim=None,
+        theoretical_density=None,
     ):
-        """Plot the off-binding duration histogram and return its samples."""
+        """Plot off-binding durations, optionally overlaying a callable density."""
         durations = self.off_binding_empty_times()
         self._plot_holding_times(
-            durations.tolist(),
+            durations,
             title="Time to empty after binding is disabled",
             bins=bins,
             figsize=figsize,
@@ -190,6 +205,9 @@ class Visualize_Multi_Trajectory:
             filename=filename,
             xlabel="Time to empty (s)",
             show=show,
+            x_lim=x_lim,
+            y_lim=y_lim,
+            theoretical_density=theoretical_density,
         )
         return durations
 
@@ -369,6 +387,11 @@ class Visualize_Multi_Trajectory:
         show_legend=True,
     ):
         """
+        if self._native is not None:
+            return self.visualize_blockwise_fast(
+                palette=palette, filename=None, show_legend=show_legend,
+                protein_widths=protein_widths,
+            )
         Draw a trajectory, expanding each protein head over its physical width.
 
         protein_widths may be a sequence ordered by protein ID (for example,
@@ -441,39 +464,111 @@ class Visualize_Multi_Trajectory:
         return fig, ax
 
     def visualize_blockwise_fast(
-    self,
-    palette=None,
-    filename="trajectory.png",
-    show_legend=True,
-    protein_widths=None,
-    time_range=None,
+        self,
+        palette=None,
+        filename="trajectory.png",
+        show_legend=True,
+        protein_widths=None,
+        time_range=None,
+        *,
+        show=True,
+        iteration=None,
     ):
         """
         Render a trajectory matrix over a specified time interval.
 
-        Only stores states and holding times within time_range.
-        If time_range is None, renders the entire trajectory.
+        With native off-binding results, specify iteration to render one
+        recorded cycle. Without a time range or iteration, renders the
+        entire recorded trajectory.
 
         protein_widths may be a sequence ordered by protein ID or a
         mapping with 1-based protein IDs.
         """
         length = self.trajectory.get_length()
-        run_time = self.trajectory.get_runtime()
+        run_time = (self._native.get_recorded_runtime() if self._native is not None
+                    else self.trajectory.get_runtime())
+
+        if iteration is not None:
+            if self._native is None:
+                raise ValueError("Selecting a state-matrix iteration requires native trajectory data")
+            if time_range is not None:
+                raise ValueError("Specify iteration or time_range, not both")
+            time_range = self._native.get_iteration_time_range(iteration)
 
         if time_range is None:
             time_start, time_end = 0.0, run_time
         else:
             time_start, time_end = time_range
-            if not (0 <= time_start < time_end <= run_time):
+            if not (0 <= time_start <= time_end <= run_time):
                 raise ValueError(
-                    f"time_range must satisfy 0 <= start < end <= {run_time}"
+                    f"time_range must lie within the recorded trajectory (0 <= start <= end <= {run_time})"
                 )
 
         palette = self._complete_palette(palette)
+        x_edges, matrix = self.get_state_matrix(time_start, time_end, protein_widths)
+
+        num_states = self._num_states()
+        colors = [palette[state_id] for state_id in range(num_states)]
+        color_map = ListedColormap(colors)
+        norm = BoundaryNorm(
+            np.arange(num_states + 1) - 0.5,
+            color_map.N
+        )
+
+        fig, ax = plt.subplots(figsize=(14, 3))
+
+        y_edges = np.arange(length + 1)
+
+        if matrix.size:
+            ax.pcolormesh(
+                x_edges, y_edges, matrix, cmap=color_map, norm=norm,
+                shading="flat", edgecolors="none",
+            )
+        if time_end > time_start:
+            ax.set_xlim(time_start, time_end)
+        if length:
+            ax.set_ylim(length, 0)
+
+        ax.set_xlabel("Time (s)")
+        ax.set_ylabel("Position")
+
+        ax.set_yticks(np.arange(length) + 0.5)
+        ax.set_yticklabels(np.arange(1, length + 1))
+
+        ax.set_title("Blockwise Multi-Protein Trajectory")
+
+        if show_legend:
+            self._add_state_legend(ax, palette)
+
+        fig.tight_layout()
+
+        if filename is not None:
+            os.makedirs("figures", exist_ok=True)
+            save_path = os.path.join("figures", filename)
+            fig.savefig(save_path, dpi=300, bbox_inches="tight")
+            print(f"Figure saved to {save_path}")
+
+        if show:
+            plt.show()
+        return fig, ax
+
+    def get_state_matrix(self, time_start=0.0, time_end=None, protein_widths=None):
+        length = self.trajectory.get_length()
+        run_time = (self._native.get_recorded_runtime() if self._native is not None
+                    else self.trajectory.get_runtime())
+        if time_end is None:
+            time_end = run_time
+        if not 0 <= time_start <= time_end <= run_time:
+            raise ValueError("Expected 0 <= start <= end <= recorded runtime")
+        if self._native is not None:
+            widths = []
+            if protein_widths is not None:
+                by_id = self._normalize_protein_widths(protein_widths)
+                widths = [by_id[i + 1] for i in range(len(by_id))]
+            return self._native.get_state_matrix(time_start, time_end, protein_widths=widths)
         protein_widths = self._normalize_protein_widths(protein_widths)
 
         state = [0] * length
-        current_time = 0.0
 
         # Store only intervals inside the requested time range
         states = []
@@ -489,7 +584,6 @@ class Visualize_Multi_Trajectory:
             # but apply edits to reconstruct the correct state.
             if event_time <= time_start:
                 self.trajectory.applyEdit(line, state)
-                current_time = event_time
                 continue
 
             # Determine the end of the current holding interval
@@ -510,7 +604,6 @@ class Visualize_Multi_Trajectory:
 
             # Apply the event and continue
             self.trajectory.applyEdit(line, state)
-            current_time = event_time
 
         # Include the final holding interval if necessary
         if times[-1] < time_end:
@@ -523,63 +616,8 @@ class Visualize_Multi_Trajectory:
             times.append(time_end)
 
         # Construct matrix only from selected intervals
-        matrix = np.asarray(states, dtype=int).T
-
-        num_states = self._num_states()
-        colors = [palette[state_id] for state_id in range(num_states)]
-        color_map = ListedColormap(colors)
-        norm = BoundaryNorm(
-            np.arange(num_states + 1) - 0.5,
-            color_map.N
-        )
-
-        fig, ax = plt.subplots(figsize=(14, 3))
-
-        x_edges = np.asarray(times)
-        y_edges = np.arange(length + 1)
-
-        ax.pcolormesh(
-            x_edges,
-            y_edges,
-            matrix,
-            cmap=color_map,
-            norm=norm,
-            shading="flat",
-            edgecolors="none",
-        )
-
-        ax.set_xlim(time_start, time_end)
-        ax.set_ylim(length, 0)
-
-        ax.set_xlabel("Time (s)")
-        ax.set_ylabel("Position")
-
-        ax.set_yticks(np.arange(length) + 0.5)
-        ax.set_yticklabels(np.arange(1, length + 1))
-
-        ax.set_title("Blockwise Multi-Protein Trajectory")
-
-        if show_legend:
-            self._add_state_legend(ax, palette)
-
-        fig.tight_layout()
-
-        os.makedirs("figures", exist_ok=True)
-        save_path = os.path.join("figures", filename)
-
-        fig.savefig(
-            save_path,
-            dpi=300,
-            bbox_inches="tight"
-        )
-
-        print(f"Figure saved to {save_path}")
-        print(f"Time range: {time_start} - {time_end}")
-        print(f"Intervals plotted: {matrix.shape[1]}")
-
-        plt.show()
-
-        return fig, ax
+        matrix = np.asarray(states, dtype=int).reshape(len(states), length).T
+        return np.asarray(times), matrix
 
     def holding_time_visualization(
         self,
@@ -589,8 +627,33 @@ class Visualize_Multi_Trajectory:
         rate=None,
         log_scale=False,
         filename="holding_time.png",
+        *,
+        x_lim=None,
+        y_lim=None,
+        theoretical_density=None,
     ):
-        """Plot visits with exactly one protein in the requested state ID."""
+        """Plot single-protein visits, optionally overlaying a callable density."""
+        holding_times = self.get_holding_times(stateIndex)
+
+        label = self._state_label(stateIndex)
+        print(f"Average holding time for {label}: {self._average(holding_times)}")
+        self._plot_holding_times(
+            holding_times,
+            title=f"Holding Time Distribution for {label}",
+            bins=bins,
+            figsize=figsize,
+            rate=rate,
+            log_scale=log_scale,
+            filename=filename or f"holding_time_state_{stateIndex}.png",
+            x_lim=x_lim,
+            y_lim=y_lim,
+            theoretical_density=theoretical_density,
+        )
+        return holding_times
+
+    def get_holding_times(self, stateIndex):
+        if self._native is not None:
+            return self._native.get_holding_times(stateIndex)
         if stateIndex < 0 or stateIndex >= self._num_states():
             raise ValueError(
                 f"stateIndex must be between 0 and {self._num_states() - 1}"
@@ -633,18 +696,6 @@ class Visualize_Multi_Trajectory:
                     and protein_index not in {0, length - 1}
                 ):
                     holding_times.append(run_time - current_time)
-
-        label = self._state_label(stateIndex)
-        print(f"Average holding time for {label}: {self._average(holding_times)}")
-        self._plot_holding_times(
-            holding_times,
-            title=f"Holding Time Distribution for {label}",
-            bins=bins,
-            figsize=figsize,
-            rate=rate,
-            log_scale=log_scale,
-            filename=filename or f"holding_time_state_{stateIndex}.png",
-        )
         return holding_times
 
     def holding_time_for_exact_state(
@@ -655,8 +706,34 @@ class Visualize_Multi_Trajectory:
         rate=None,
         log_scale=False,
         filename="holding_time_exact_state.png",
+        *,
+        x_lim=None,
+        y_lim=None,
+        theoretical_density=None,
     ):
-        """Plot holding times for an exact list of multi-protein state IDs."""
+        """Plot exact-state holding times, optionally overlaying a callable density."""
+        target_state = list(target_state)
+        holding_times = self.get_holding_times_for_exact_state(target_state)
+
+        print(f"Target state: {target_state}")
+        print(f"Average holding time: {self._average(holding_times)}")
+        self._plot_holding_times(
+            holding_times,
+            title=f"Holding Time Distribution for State {target_state}",
+            bins=bins,
+            figsize=figsize,
+            rate=rate,
+            log_scale=log_scale,
+            filename=filename,
+            x_lim=x_lim,
+            y_lim=y_lim,
+            theoretical_density=theoretical_density,
+        )
+        return holding_times
+
+    def get_holding_times_for_exact_state(self, target_state):
+        if self._native is not None:
+            return self._native.get_holding_times_for_exact_state(target_state)
         length = self.trajectory.get_length()
         run_time = self.trajectory.get_runtime()
         target_state = list(target_state)
@@ -691,23 +768,11 @@ class Visualize_Multi_Trajectory:
 
         if current_time < run_time and state == target_state:
             holding_times.append(run_time - current_time)
-
-        print(f"Target state: {target_state}")
-        print(f"Average holding time: {self._average(holding_times)}")
-        self._plot_holding_times(
-            holding_times,
-            title=f"Holding Time Distribution for State {target_state}",
-            bins=bins,
-            figsize=figsize,
-            rate=rate,
-            log_scale=log_scale,
-            filename=filename,
-        )
         return holding_times
 
     @staticmethod
     def _average(values):
-        return float(np.mean(values)) if values else 0.0
+        return float(np.mean(values)) if len(values) else 0.0
 
     @staticmethod
     def _plot_holding_times(
@@ -721,9 +786,13 @@ class Visualize_Multi_Trajectory:
         *,
         xlabel="Holding time",
         show=True,
+        x_lim=None,
+        y_lim=None,
+        theoretical_density=None,
     ):
+        """Render durations and evaluate the optional density on a NumPy array of x values."""
         fig, ax = plt.subplots(figsize=figsize)
-        if holding_times:
+        if len(holding_times):
             ax.hist(
                 holding_times,
                 bins=bins,
@@ -736,7 +805,25 @@ class Visualize_Multi_Trajectory:
         if log_scale:
             ax.set_yscale("log")
 
-        if rate is not None and holding_times:
+        if x_lim is not None:
+            ax.set_xlim(x_lim)
+        if y_lim is not None:
+            ax.set_ylim(y_lim)
+
+        if theoretical_density is not None:
+            left, right = ax.get_xlim()
+            if x_lim is None:
+                left = max(left, 0.0)
+            x = np.linspace(left, right, 300)
+            ax.plot(
+                x,
+                theoretical_density(x),
+                linestyle="--",
+                linewidth=2,
+                label="Theoretical density",
+                scalex=False,
+            )
+        elif rate is not None and len(holding_times):
             x = np.linspace(0, max(holding_times), 300)
             ax.plot(
                 x,
@@ -748,7 +835,7 @@ class Visualize_Multi_Trajectory:
         ax.set_xlabel(xlabel)
         ax.set_ylabel("Density")
         ax.set_title(title)
-        if holding_times:
+        if len(holding_times) or theoretical_density is not None:
             ax.legend()
 
         fig.tight_layout()
@@ -779,6 +866,8 @@ class Visualize_Multi_Trajectory:
 
     def get_stationary_prob(self, target_state, burn_in=0.0):
         """
+        if self._native is not None:
+            return self._native.get_stationary_prob(target_state, burn_in)
         Estimate the stationary probabilities of an exact target state
         and the completely free state.
 
@@ -850,6 +939,10 @@ class Visualize_Multi_Trajectory:
         figsize=(6, 4),
         log_scale=False,
         filename="multi_tf_off_binding.png",
+        *,
+        x_lim=None,
+        y_lim=None,
+        theoretical_density=None,
     ):
         """
         Sample full protein-binding durations at regularly spaced switch times.
@@ -868,6 +961,9 @@ class Visualize_Multi_Trajectory:
         The same episode is sampled multiple times if it overlaps multiple
         switch points. This produces length-biased sampling.
 
+        Optionally overlay a callable theoretical density evaluated at the
+        displayed x values.
+
         Returns:
             holding_times:
                 List of full binding durations, one per sampled protein.
@@ -881,7 +977,40 @@ class Visualize_Multi_Trajectory:
                     unbinding_time
                     holding_time
         """
-        from bisect import bisect_left
+        holding_times, sample_records = self.sample_binding_episodes(sample_length)
+
+        # ------------------------------------------------------------
+        # STEP 6: Plot the histogram.
+        #
+        # Each observation represents the full duration of a binding
+        # episode overlapping a switch point.
+        #
+        # Repeated episodes are intentionally NOT deduplicated.
+        # ------------------------------------------------------------
+
+        print(f"Switch spacing: {sample_length}")
+        print(f"Number of sampled holding times: {len(holding_times)}")
+        print(f"Average holding time: {self._average(holding_times)}")
+
+        self._plot_holding_times(
+            holding_times,
+            title="Multi-TF Off-Binding Holding Time Distribution",
+            bins=bins,
+            figsize=figsize,
+            rate=None,
+            log_scale=log_scale,
+            filename=filename,
+            x_lim=x_lim,
+            y_lim=y_lim,
+            theoretical_density=theoretical_density,
+        )
+
+        return holding_times, sample_records
+
+    def sample_binding_episodes(self, sample_length=1000):
+        """Compute length-biased samples without rendering a histogram."""
+        if self._native is not None:
+            return self._native.sample_binding_episodes(sample_length)
 
         if sample_length <= 0:
             raise ValueError("sample_length must be positive")
@@ -1106,28 +1235,4 @@ class Visualize_Multi_Trajectory:
                 "unbinding_time": unbinding_time,
                 "holding_time": holding_time,
             })
-
-        # ------------------------------------------------------------
-        # STEP 6: Plot the histogram.
-        #
-        # Each observation represents the full duration of a binding
-        # episode overlapping a switch point.
-        #
-        # Repeated episodes are intentionally NOT deduplicated.
-        # ------------------------------------------------------------
-
-        print(f"Switch spacing: {sample_length}")
-        print(f"Number of sampled holding times: {len(holding_times)}")
-        print(f"Average holding time: {self._average(holding_times)}")
-
-        self._plot_holding_times(
-            holding_times,
-            title="Multi-TF Off-Binding Holding Time Distribution",
-            bins=bins,
-            figsize=figsize,
-            rate=None,
-            log_scale=log_scale,
-            filename=filename,
-        )
-
         return holding_times, sample_records

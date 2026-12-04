@@ -1,8 +1,10 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <vector>
 #include <memory>
+#include <optional>
 #include <random>
 #include <string>
 
@@ -10,6 +12,7 @@
 #include "SubChain.h"
 #include "SubChainTopo.h"
 #include "FenwickTree.h"
+#include "TrajectoryData.h"
 
 /**
  * @file MultiTFMarkovChain.h
@@ -65,11 +68,17 @@ public:
      * @brief Runs repeated cycles of binding followed by complete dissociation.
      * @param onBindingTime Time with new binding enabled in each cycle.
      * @param iterations Number of cycles to run in one trajectory.
+     * @param mode Controls whether to retain event histories when no prefix is supplied.
+     * @param numFullTrajectories Optional number of leading cycles to record in full.
      */
-    void runOffBindingTest(float onBindingTime, int iterations);
+    void runOffBindingTest(float onBindingTime, int iterations,
+                           RecordingMode mode = RecordingMode::FULL_TRAJECTORY,
+                           std::optional<int> numFullTrajectories = {});
 
     /** @brief Runs independent off-binding cycles using up to numThreads workers. */
-    void parallelOffBindingTest(float onBindingTime, int iterations, int numThreads);
+    void parallelOffBindingTest(float onBindingTime, int iterations, int numThreads,
+                                RecordingMode mode = RecordingMode::FULL_TRAJECTORY,
+                                std::optional<int> numFullTrajectories = {});
 
     /**
      * @brief Writes the current trajectory history to CSV.
@@ -91,29 +100,52 @@ public:
     void exportOccupancy(const std::string& filename) const;
 
     int getNumIterations() const {
-        return static_cast<int>(pastEvents_.size());
+        return static_cast<int>(getNumEvents());
     }
 
-private:
-    void validateSequence() const;
+    std::size_t getNumEvents() const { return history_->events.size(); }
+    int getLength() const { return length_; }
+    int getNumSides() const { return topo_.getNumSides(); }
+    int getNumProteins() const { return topo_.getNumProteins(); }
+    double getRuntime() const { return offBindingRun_ ? currentTime_ : observationTime_; }
+    double getRecordedRuntime() const {
+        return offBindingRun_ ? (history_->markers.empty() ? 0.0 : history_->markers.back().time)
+                              : observationTime_;
+    }
+    double getCurrentTime() const { return currentTime_; }
+    bool isOffBindingRun() const { return offBindingRun_; }
+    double getOnBindingTime() const { return onBindingTime_; }
+    std::vector<int> getProteinWidths() const;
+    const std::vector<int>& getInitialState() const { requireTrajectory(); return history_->initialState; }
+    std::vector<int> getCurrentState() const;
+    const std::vector<PastEvent>& getEvents() const { requireTrajectory(); return history_->events; }
+    const std::vector<double>& getEventTimes() const { requireTrajectory(); return history_->times; }
+    const std::vector<int>& getOccupancy() const { requireTrajectory(); return history_->occupancy; }
+    const std::vector<OccupancyMarker>& getOccupancyMarkers() const { requireTrajectory(); return history_->markers; }
+    std::shared_ptr<const TrajectoryData> getTrajectoryData() const { return history_; }
+    /** Returns the compact duration buffer, or null before a completed off-binding run. */
+    std::shared_ptr<const std::vector<double>> getWashoutDurations() const { return washoutDurations_; }
+    std::size_t getNumFullTrajectories() const { return history_->markers.size() / 2; }
+    std::size_t getNumSimulatedIterations() const { return washoutDurations_ ? washoutDurations_->size() : 0; }
+    void requireTrajectory() const;
+    void setSeed(std::uint32_t seed) { rng_.seed(seed); }
 
-    /** @brief Resets the clock and history from the current chain state. */
+    /** Clears the recorded trajectory and clock, retaining the current configuration. */
     void resetTrajectory();
 
-    /** @brief Appends a single off-binding cycle to the current trajectory. */
-    void runOffBindingCycle(float onBindingTime);
+private:
+    MultiTFMarkovChain(int length, const SubChainTopo& topo, std::vector<float> sequence, bool record);
+    MultiTFMarkovChain(int length, const SubChainTopo& topo, const std::vector<State>& initialStates,
+                       std::vector<float> sequence, bool record);
+    void validateSequence() const;
+    void clearTrajectory();
+    void captureInitialState();
 
-    /** @brief Selects, applies, and records an event at the current time. */
-    void applyNextEvent();
+    /** @brief Simulates one off-binding cycle and returns its washout duration. */
+    double runOffBindingCycle(float onBindingTime, bool record);
 
-    /**
-     * @struct PastEvent
-     * @brief Associates an applied edit with its zero-based strand position.
-     */
-    struct PastEvent {
-        int index; /**< Head-site index at which the edit fired. */
-        Edit edit; /**< Applied transition. */
-    };
+    /** @brief Selects and applies an event, optionally recording it. */
+    void applyNextEvent(bool record = true);
 
     /** Non-owning topology reference. */
     const SubChainTopo& topo_;
@@ -127,27 +159,15 @@ private:
     /** Owned local states in strand order. */
     std::vector<std::unique_ptr<SubChain>> currentChain_;
 
-    /** Initial and post-edit numbers of bound protein molecules. */
-    std::vector<int> pastOccupancy_;
-
-    struct OccupancyMarker {
-        std::size_t eventCount;
-        double time;
-        const char* phase;
-    };
-
-    std::vector<OccupancyMarker> occupancyMarkers_;
+    std::shared_ptr<TrajectoryData> history_ = std::make_shared<TrajectoryData>();
+    std::shared_ptr<const std::vector<double>> washoutDurations_;
+    int currentOccupancy_ = 0;
     double onBindingTime_ = 0.0;
     bool offBindingRun_ = false;
+    double observationTime_ = 0.0;
 
     /** Current trajectory time. */
     double currentTime_;
-
-    /** Applied events in chronological order. */
-    std::vector<PastEvent> pastEvents_;
-
-    /** Event times aligned by index with pastEvents_. */
-    std::vector<double> pastTimes_;
 
     /** Total exit rate of each sub-chain. */
     std::vector<double> subChainExitRates_;

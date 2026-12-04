@@ -2,11 +2,22 @@ CXXFLAGS ?= -O2 -Wall -Wextra -Wpedantic
 OPENMP_CXXFLAGS ?= -fopenmp
 OPENMP_LDLIBS ?= -fopenmp
 BUILD_DIR ?= build
+PYTHON ?= python3
+
+ifeq ($(shell uname -s),Darwin)
+PYTHON_LINK_FLAGS ?= -undefined dynamic_lookup
+ifeq ($(origin CXX),default)
+HOMEBREW_GXX := $(shell if command -v brew >/dev/null 2>&1; then ls "$$(brew --prefix gcc)/bin"/g++-[0-9]* 2>/dev/null | tail -n 1; fi)
+ifneq ($(HOMEBREW_GXX),)
+CXX := $(HOMEBREW_GXX)
+endif
+endif
+endif
 
 SOURCES := $(filter-out src/Main.cpp,$(wildcard src/*.cpp))
 HEADERS := $(wildcard include/*.h)
 
-.PHONY: all test benchmark
+.PHONY: all test benchmark python test-python clean
 all: $(BUILD_DIR)/multitf-model
 
 $(BUILD_DIR):
@@ -23,3 +34,21 @@ test: $(BUILD_DIR)/parallel-off-binding-test
 
 benchmark: $(BUILD_DIR)/parallel-off-binding-test
 	$(BUILD_DIR)/parallel-off-binding-test --benchmark
+
+ifneq ($(filter python test-python,$(MAKECMDGOALS)),)
+PYTHON_SUFFIX := $(shell $(PYTHON) -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX") or ".so")')
+
+python: $(BUILD_DIR)/multitf$(PYTHON_SUFFIX)
+
+$(BUILD_DIR)/multitf$(PYTHON_SUFFIX): bindings/bindings.cpp $(SOURCES) $(HEADERS) | $(BUILD_DIR)
+	@$(PYTHON) -m pybind11 --includes >/dev/null || { echo "Install pybind11 for $(PYTHON) before building."; exit 1; }
+	$(CXX) $(CPPFLAGS) -Iinclude $(CXXFLAGS) -std=c++17 -fPIC -shared $(OPENMP_CXXFLAGS) \
+		$$($(PYTHON) -m pybind11 --includes) $(filter %.cpp,$^) $(LDFLAGS) \
+		$(PYTHON_LINK_FLAGS) $(OPENMP_LDLIBS) $(LDLIBS) -o $@
+
+test-python: python
+	PYTHONPATH="$(BUILD_DIR):python:$$PYTHONPATH" MPLBACKEND=Agg $(PYTHON) -m unittest discover -s tests -p 'test_*.py'
+endif
+
+clean:
+	$(RM) "$(BUILD_DIR)/multitf-model" "$(BUILD_DIR)/parallel-off-binding-test" "$(BUILD_DIR)"/multitf*.so

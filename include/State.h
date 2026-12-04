@@ -3,6 +3,8 @@
 
 #include <cstddef>
 #include <functional>
+#include <limits>
+#include <stdexcept>
 
 #include "Edit.h"
 
@@ -184,17 +186,23 @@ struct State {
         int proteinIndex = protein - 1;
         int sideIndex = strandSide - 1;
 
-        int perBindingType = num_sides * num_proteins;
+        if (!isBoundNs() && !isBoundS()) return -1;
+        const auto perBindingType = static_cast<long long>(num_sides) * num_proteins;
+        const auto id = 1 + static_cast<long long>(proteinIndex) * num_sides + sideIndex
+                      + (isBoundS() ? perBindingType : 0);
+        return id <= std::numeric_limits<int>::max() ? static_cast<int>(id) : -1;
+    }
 
-        if (isBoundNs()) {
-            return 1 + proteinIndex * num_sides + sideIndex;
+    /** Decodes a topology-specific identifier into a head state. */
+    static State fromStateID(int id, int numSides, int numProteins) {
+        if (id == 0) return {};
+        const auto perType = static_cast<long long>(numSides) * numProteins;
+        if (id < 0 || numSides <= 0 || numProteins <= 0 || id > 2 * perType) {
+            throw std::invalid_argument("Invalid state ID for this topology.");
         }
-
-        if (isBoundS()) {
-            return 1 + perBindingType + proteinIndex * num_sides + sideIndex;
-        }
-
-        return -1;
+        const int offset = (id - 1) % perType;
+        return {id <= perType ? StateType::BOUND_NS : StateType::BOUND_S,
+                offset % numSides + 1, offset / numSides + 1};
     }
 
     /**
