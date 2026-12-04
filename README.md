@@ -212,3 +212,69 @@ Run the regression suite and the no-rendering benchmark with:
 make CXX=g++-16 PYTHON=python test test-python
 python python/benchmark_native.py
 ```
+
+## Phase 1 cluster washout diagnostic
+
+Run the serial diagnostic from Python or Jupyter after rebuilding the extension.
+The example runs the same seeded configuration twice, once tracking all initial
+clusters and once selecting specific sizes.
+
+```sh
+make CXX=g++-16 PYTHON=python python
+PYTHONPATH=build:python python python/example_cluster_washout.py
+make CXX=g++-16 PYTHON=python test test-python
+```
+
+```python
+result = chain.cluster_washout_test(
+    on_binding_time=8, max_events=25, cluster_sizes=[2, 3, 5], verbose=True
+)
+print(result["termination_reason"], result["completed_washout_times"])
+```
+
+Omit `cluster_sizes` to track every initial cluster. Pass a single positive
+integer, a nonempty list of distinct sizes, or the inclusive bounds
+`min_cluster_size` and `max_cluster_size`. The list and bounds apply only to
+initial size and cannot be combined. Absolute simulation time is reported
+separately from all dissociation and washout times, which are relative to
+binding shutdown. An event limit or a state with no enabled events censors
+survivors and leaves their times unset (`None` in Python). Empty DNA is a
+successful zero-event washout. `verbose=False` suppresses normal output
+while keeping every validation check active.
+
+The reusable C++ entry points are `ClusterDetector::detect`,
+`ClusterTracker::initialize`, `ClusterTracker::observe`,
+`ClusterTracker::finish`, and `MultiTFMarkovChain::clusterWashoutTest`.
+The detector scans expanded site states from left to right, counting heads
+and validating continuation sites. Adjacent occupied footprints form one
+physical cluster, irrespective of protein type, binding state, or cooperation.
+The chain still permits only one occupant per DNA site. The Python diagnostic
+uses the existing single-sided topology.
+
+The tracker uses a head-indexed table and assigns IDs only to selected
+constituents. Initial cluster IDs are physical-cluster ordinals at shutdown,
+so selected IDs may have gaps. Slides relocate the table entry, internal
+specific/nonspecific and side switches update the existing entry, and only
+`UNBIND_NS` records departure. `UNBIND_S` returns a molecule to its
+nonspecific state. A later `BIND_NS` creates an untracked head. A cluster's
+washout time is the maximum observed departure time of its original members,
+regardless of physical fragmentation or merging.
+
+Phase 1 acceptance checks include independent detector and tracker fixtures,
+scripted CTMC edits covering fragmentation and merging, a deliberate
+validation failure, and a Python-accessible seeded diagnostic that matches
+the production washout's physical events. The diagnostic rescans DNA after
+each event and compares the tracked IDs and departures with a separate
+reference derived from the pre- and post-edit configurations. Failure reports
+include the edit and both configurations. The test leaves the chain at the
+last observed configuration and does not save a diagnostic event history.
+
+Detection and tracker setup are linear in chain length plus the number of
+requested sizes (expected time for hash lookups). Local tracker updates take
+constant time. Persistent tracker storage is O(L + B + C) for chain length L,
+B tracked molecules and C tracked initial clusters, with compact records
+O(B + C). The diagnostic additionally scans O(L + B + C) per event and prints
+one checkpoint at a time. For Phase 2, initialize a tracker once at
+`beginWashout` for each participating worker and feed it the local
+`PastEvent` returned by `applyNextEvent`. The reference validator, full
+rescans, and diagnostic printing stay outside that production path.

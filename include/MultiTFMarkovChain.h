@@ -13,6 +13,7 @@
 #include "SubChainTopo.h"
 #include "FenwickTree.h"
 #include "TrajectoryData.h"
+#include "ClusterWashoutDiagnostic.h"
 
 /**
  * @file MultiTFMarkovChain.h
@@ -80,6 +81,12 @@ public:
                                 RecordingMode mode = RecordingMode::FULL_TRAJECTORY,
                                 std::optional<int> numFullTrajectories = {});
 
+    /** Serial, checked diagnostic; leaves the chain at the final observed configuration. */
+    ClusterWashoutResult clusterWashoutTest(float onBindingTime, std::ostream& out,
+                                            std::optional<int> maxEvents = {},
+                                            const ClusterSizeSelection& selection = {},
+                                            bool verbose = true);
+
     /**
      * @brief Writes the current trajectory history to CSV.
      * @param filename Output path.
@@ -143,9 +150,13 @@ private:
 
     /** @brief Simulates one off-binding cycle and returns its washout duration. */
     double runOffBindingCycle(float onBindingTime, bool record);
+    double beginWashout(float onBindingTime, bool record);
+    double advanceWashoutClock();
+    std::vector<bool> bindingFlags() const;
+    void restoreBindingFlags(const std::vector<bool>& flags) const;
 
     /** @brief Selects and applies an event, optionally recording it. */
-    void applyNextEvent(bool record = true);
+    PastEvent applyNextEvent(bool record = true);
 
     /** Non-owning topology reference. */
     const SubChainTopo& topo_;

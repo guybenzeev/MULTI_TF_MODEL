@@ -6,12 +6,103 @@
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
+#include <map>
 #include <mutex>
+#include <ostream>
 
 namespace py = pybind11;
 using namespace pybind11::literals;
 
 namespace {
+// Redirect only this diagnostic stream. Flush a single checkpoint at a time to
+// Python's stdout, including the stream installed by Jupyter.
+class DiagnosticOutput : public std::streambuf {
+public:
+    explicit DiagnosticOutput(py::object target) : target_(std::move(target)) {}
+
+protected:
+    int_type overflow(int_type value) override {
+        if (!traits_type::eq_int_type(value, traits_type::eof())) {
+            buffer_.push_back(traits_type::to_char_type(value));
+        }
+        return traits_type::not_eof(value);
+    }
+
+    std::streamsize xsputn(const char* data, std::streamsize size) override {
+        buffer_.append(data, static_cast<std::size_t>(size));
+        return size;
+    }
+
+    int sync() override {
+        if (!buffer_.empty()) {
+            py::gil_scoped_acquire lock;
+            target_.attr("write")(buffer_);
+            target_.attr("flush")();
+            buffer_.clear();
+        }
+        return 0;
+    }
+
+private:
+    py::object target_;
+    std::string buffer_;
+};
+
+py::dict physicalMolecule(const PhysicalMolecule& molecule) {
+    return py::dict("head"_a = molecule.head, "width"_a = molecule.width, "protein_id"_a = molecule.protein,
+                    "strand_side"_a = molecule.side, "binding_state"_a = molecule.binding);
+}
+
+py::dict diagnosticResult(const ClusterWashoutResult& result) {
+    std::map<int, int> distribution;
+    py::list initial, clusters, molecules, dissociationTimes, washoutTimes;
+    for (const auto& group : result.initialPhysicalClusters) {
+        ++distribution[group.size()];
+        py::list members;
+        for (const auto& molecule : group.molecules) members.append(physicalMolecule(molecule));
+        initial.append(py::dict("initial_cluster_id"_a = py::len(initial), "size"_a = group.size(),
+                               "left"_a = group.left, "right"_a = group.right,
+                               "specific_count"_a = group.specificCount,
+                               "nonspecific_count"_a = group.nonspecificCount, "molecules"_a = members));
+    }
+    for (const auto& molecule : result.molecules) {
+        auto row = py::dict("molecule_id"_a = molecule.id, "initial_cluster_id"_a = molecule.initialClusterId,
+                            "initial_head"_a = molecule.initial.head, "initial_width"_a = molecule.initial.width,
+                            "initial_protein_id"_a = molecule.initial.protein,
+                            "initial_strand_side"_a = molecule.initial.side,
+                            "initial_binding_state"_a = molecule.initial.binding);
+        row["current_head"] = py::cast(molecule.currentHead);
+        row["current_strand_side"] = molecule.currentHead ? py::cast(molecule.currentSide) : py::none();
+        row["current_binding_state"] = molecule.currentHead ? py::cast(molecule.currentBinding) : py::none();
+        row["dissociation_time"] = py::cast(molecule.dissociationTime);
+        row["censored"] = !molecule.dissociationTime;
+        if (molecule.dissociationTime) dissociationTimes.append(*molecule.dissociationTime);
+        molecules.append(std::move(row));
+    }
+    for (const auto& cluster : result.clusters) {
+        if (cluster.washoutTime) washoutTimes.append(*cluster.washoutTime);
+        py::list constituentTimes;
+        for (int id : cluster.moleculeIds) constituentTimes.append(py::cast(result.molecules[id].dissociationTime));
+        clusters.append(py::dict("initial_cluster_id"_a = cluster.id, "initial_size"_a = cluster.size(),
+            "initial_left"_a = cluster.left, "initial_right"_a = cluster.right,
+            "initial_specific_count"_a = cluster.specificCount, "initial_nonspecific_count"_a = cluster.nonspecificCount,
+            "molecule_ids"_a = cluster.moleculeIds, "protein_composition"_a = cluster.proteinComposition,
+            "remaining_proteins"_a = cluster.survivors, "first_dissociation_time"_a = cluster.firstDissociationTime,
+            "washout_time"_a = cluster.washoutTime, "dissociation_times"_a = constituentTimes,
+            "completed"_a = cluster.washoutTime.has_value(), "censored"_a = cluster.censored));
+    }
+    return py::dict("validation_passed"_a = result.failedChecks == 0, "event_count"_a = result.events,
+        "washout_start_time"_a = result.washoutStart, "observation_duration"_a = result.duration,
+        "termination_reason"_a = result.terminationReason, "initial_bound_proteins"_a = result.initialBoundProteins,
+        "remaining_bound_proteins"_a = result.remainingBoundProteins, "initial_cluster_count"_a = py::len(initial),
+        "initial_cluster_size_distribution"_a = distribution, "initial_physical_clusters"_a = initial,
+        "selected_cluster_count"_a = py::len(clusters), "clusters"_a = clusters, "molecules"_a = molecules,
+        "dissociation_times"_a = dissociationTimes, "completed_washout_times"_a = washoutTimes,
+        "completed_cluster_count"_a = py::len(washoutTimes),
+        "censored_cluster_count"_a = py::len(clusters) - py::len(washoutTimes),
+        "validation_checks"_a = result.validationChecks, "failed_checks"_a = result.failedChecks);
+}
+
 // Every Python chain owns a clone, even when the same topology is passed twice.
 class PythonChain {
 public:
@@ -229,6 +320,24 @@ PYBIND11_MODULE(multitf, module) {
         }, "on_binding_time"_a, "iterations"_a, "num_threads"_a,
            "recording_mode"_a = RecordingMode::FULL_TRAJECTORY, "num_full_trajectories"_a = py::none(),
            "Run independent cycles in OpenMP and return all durations in logical iteration order.")
+        .def("cluster_washout_test", [](PythonChain& self, float time, std::optional<int> maxEvents,
+                                      std::optional<std::variant<int, std::vector<int>>> sizes, bool verbose,
+                                      std::optional<int> minimum, std::optional<int> maximum) {
+            ClusterSizeSelection selection{{}, minimum, maximum};
+            if (sizes) {
+                if (auto* single = std::get_if<int>(&*sizes)) selection.sizes = std::vector<int>{*single};
+                else selection.sizes = std::move(std::get<std::vector<int>>(*sizes));
+            }
+            DiagnosticOutput buffer(py::module_::import("sys").attr("stdout"));
+            std::ostream out(&buffer);
+            out.exceptions(std::ios::badbit);
+            auto result = self.withChain([&](auto& chain) {
+                return chain.clusterWashoutTest(time, out, maxEvents, selection, verbose);
+            });
+            return diagnosticResult(result);
+        }, "on_binding_time"_a, "max_events"_a = py::none(), "cluster_sizes"_a = py::none(), "verbose"_a = true,
+           py::kw_only(), "min_cluster_size"_a = py::none(), "max_cluster_size"_a = py::none(),
+           "Run a serial cluster diagnostic. Times are relative to binding shutdown unless specified.")
         .def("reset_trajectory", [](PythonChain& self) {
             self.withChain([](auto& chain) { chain.resetTrajectory(); });
         }, "Clear history and reset the clock, retaining the current configuration.")

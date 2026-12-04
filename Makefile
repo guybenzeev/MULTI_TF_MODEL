@@ -29,8 +29,12 @@ $(BUILD_DIR)/multitf-model: src/Main.cpp $(SOURCES) $(HEADERS) | $(BUILD_DIR)
 $(BUILD_DIR)/parallel-off-binding-test: tests/parallel_off_binding.cpp $(SOURCES) $(HEADERS) | $(BUILD_DIR)
 	$(CXX) $(CPPFLAGS) -Iinclude $(CXXFLAGS) -std=c++17 $(OPENMP_CXXFLAGS) $(filter %.cpp,$^) $(LDFLAGS) $(OPENMP_LDLIBS) $(LDLIBS) -o $@
 
-test: $(BUILD_DIR)/parallel-off-binding-test
+$(BUILD_DIR)/cluster-tracking-test: tests/cluster_tracking.cpp $(SOURCES) $(HEADERS) | $(BUILD_DIR)
+	$(CXX) $(CPPFLAGS) -Iinclude $(CXXFLAGS) -std=c++17 $(OPENMP_CXXFLAGS) $(filter %.cpp,$^) $(LDFLAGS) $(OPENMP_LDLIBS) $(LDLIBS) -o $@
+
+test: $(BUILD_DIR)/parallel-off-binding-test $(BUILD_DIR)/cluster-tracking-test
 	cd $(BUILD_DIR) && ./parallel-off-binding-test
+	$(BUILD_DIR)/cluster-tracking-test
 
 benchmark: $(BUILD_DIR)/parallel-off-binding-test
 	$(BUILD_DIR)/parallel-off-binding-test --benchmark
@@ -51,4 +55,5 @@ test-python: python
 endif
 
 clean:
-	$(RM) "$(BUILD_DIR)/multitf-model" "$(BUILD_DIR)/parallel-off-binding-test" "$(BUILD_DIR)"/multitf*.so
+	$(RM) "$(BUILD_DIR)/multitf-model" "$(BUILD_DIR)/parallel-off-binding-test" \
+		"$(BUILD_DIR)/cluster-tracking-test" "$(BUILD_DIR)"/multitf*.so

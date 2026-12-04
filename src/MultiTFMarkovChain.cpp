@@ -291,15 +291,7 @@ void MultiTFMarkovChain::runOffBindingTest(float onBindingTime, int iterations,
         washoutDurations_ = std::move(durations);
         return;
     }
-    std::vector<bool> originalBindingFlags;
-    for (int i = 0; i < topo_.getNumProteins(); ++i) {
-        originalBindingFlags.push_back(topo_.getProteinForSubChain(i)->getNoOnBinding());
-    }
-    const auto restoreBindingFlags = [&] {
-        for (int i = 0; i < topo_.getNumProteins(); ++i) {
-            topo_.setNoOnBinding(i, originalBindingFlags[i]);
-        }
-    };
+    const auto originalBindingFlags = bindingFlags();
 
     try {
         for (int iteration = 0; iteration < iterations; ++iteration) {
@@ -307,14 +299,26 @@ void MultiTFMarkovChain::runOffBindingTest(float onBindingTime, int iterations,
             (*durations)[iteration] = runOffBindingCycle(onBindingTime, iteration < fullCount);
         }
     } catch (...) {
-        restoreBindingFlags();
+        restoreBindingFlags(originalBindingFlags);
         throw;
     }
-    restoreBindingFlags();
+    restoreBindingFlags(originalBindingFlags);
     washoutDurations_ = std::move(durations);
 }
 
-double MultiTFMarkovChain::runOffBindingCycle(float onBindingTime, bool record) {
+std::vector<bool> MultiTFMarkovChain::bindingFlags() const {
+    std::vector<bool> flags;
+    for (int i = 0; i < topo_.getNumProteins(); ++i) {
+        flags.push_back(topo_.getProteinForSubChain(i)->getNoOnBinding());
+    }
+    return flags;
+}
+
+void MultiTFMarkovChain::restoreBindingFlags(const std::vector<bool>& flags) const {
+    for (int i = 0; i < topo_.getNumProteins(); ++i) topo_.setNoOnBinding(i, flags[i]);
+}
+
+double MultiTFMarkovChain::beginWashout(float onBindingTime, bool record) {
     if (record && history_->occupancy.empty()) captureInitialState();
     topo_.setNoOnBinding(false);
     initializeExitRates();
@@ -332,11 +336,22 @@ double MultiTFMarkovChain::runOffBindingCycle(float onBindingTime, bool record) 
     topo_.setNoOnBinding(true);
     initializeExitRates();
     if (record) history_->markers.push_back({history_->times.size(), currentTime_, "binding_off"});
+    return bindingEndTime;
+}
+
+double MultiTFMarkovChain::advanceWashoutClock() {
+    if (totalExitRate_ <= 0.0) {
+        throw std::runtime_error("Cannot empty the chain: bound molecules remain with zero exit rate.");
+    }
+    const double holdingTime = findHoldingTime();
+    currentTime_ += holdingTime;
+    return holdingTime;
+}
+
+double MultiTFMarkovChain::runOffBindingCycle(float onBindingTime, bool record) {
+    const double bindingEndTime = beginWashout(onBindingTime, record);
     while (currentOccupancy_ > 0) {
-        if (totalExitRate_ <= 0.0) {
-            throw std::runtime_error("Cannot empty the chain: bound molecules remain with zero exit rate.");
-        }
-        currentTime_ += findHoldingTime();
+        advanceWashoutClock();
         applyNextEvent(record);
     }
     if (record) history_->markers.push_back({history_->times.size(), currentTime_, "empty"});
@@ -541,7 +556,7 @@ std::vector<int> MultiTFMarkovChain::getProteinWidths() const {
     return widths;
 }
 
-void MultiTFMarkovChain::applyNextEvent(bool record) {
+PastEvent MultiTFMarkovChain::applyNextEvent(bool record) {
     std::uniform_real_distribution<double> dist(0.0, totalExitRate_);
     double threshold = dist(rng_);
     selectedSubChainIndex_ = selectSubChainFromTree(threshold);
@@ -558,11 +573,13 @@ void MultiTFMarkovChain::applyNextEvent(bool record) {
     } else if (nextEdit.type == EditType::UNBIND_NS) {
         --currentOccupancy_;
     }
+    const PastEvent event{selectedSubChainIndex_, nextEdit};
     if (record) {
         history_->times.push_back(currentTime_);
-        history_->events.push_back(PastEvent{selectedSubChainIndex_, nextEdit});
+        history_->events.push_back(event);
         history_->occupancy.push_back(currentOccupancy_);
     }
+    return event;
 }
 
 void MultiTFMarkovChain::writeToCSV(const std::string& filename, double runTime) const {
