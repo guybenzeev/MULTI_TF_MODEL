@@ -343,6 +343,40 @@ void scriptedDiagnosticTest() {
     assert(trace.str().find("Old position: 6\nNew position: 5") != std::string::npos);
     assert(trace.str().find("Cluster 1: 1/1 surviving, active IDs [3]") != std::string::npos);
 
+    MultiTFMarkovChain production(12, topo, initial);
+    production.setSeed(9);
+    ClusterTrackingConfig tracking;
+    tracking.enabled = true;
+    production.runOffBindingTest(0, 1, RecordingMode::FULL_TRAJECTORY, {}, tracking);
+    const auto recorded = production.getClusterTrackingResults();
+    const auto& iteration = recorded->iterations.at(0);
+    assert(recorded->physicalDetections == 1 && recorded->localEdits == 8);
+    assert(iteration.observationDuration == result.duration);
+    for (std::size_t i = 0; i < result.molecules.size(); ++i) {
+        assert(iteration.molecules[i].dissociationTime == result.molecules[i].dissociationTime);
+        assert(iteration.molecules[i].initialClusterId == result.molecules[i].initialClusterId);
+    }
+    for (std::size_t i = 0; i < result.clusters.size(); ++i) {
+        assert(iteration.clusters[i].washoutTime == result.clusters[i].washoutTime);
+    }
+    const auto& events = production.getEvents();
+    assert(events[0].edit.type == EditType::BIND_S && events[1].edit.type == EditType::UNBIND_S);
+    assert(events[3].edit.type == EditType::SLIDE_LEFT && events[4].edit.type == EditType::SLIDE_LEFT);
+
+    tracking.selection.sizes = std::vector<int>{3};
+    tracking.recordInitialSizeDistribution = true;
+    MultiTFMarkovChain filtered(12, topo, initial);
+    filtered.setSeed(9);
+    filtered.runOffBindingTest(0, 1, RecordingMode::WASHOUT_ONLY, {}, tracking);
+    const auto filteredResult = filtered.getClusterTrackingResults();
+    const auto& selected = filteredResult->iterations.at(0);
+    assert(selected.initialSizeDistribution.at(1) == 1 && selected.initialSizeDistribution.at(3) == 1);
+    assert(selected.clusters.size() == 1 && selected.clusters[0].size() == 3);
+    assert(selected.clusters[0].washoutTime == result.clusters[0].washoutTime);
+    assert(selected.observationDuration == result.duration &&
+           *selected.clusters[0].washoutTime < selected.observationDuration);
+    assert(filteredResult->localEdits == result.events);
+
     // A test-only topology violates shutdown so the diagnostic must report the full failure.
     ScriptedTopology invalidTopo;
     invalidTopo.allow(initial, {10, {EditType::BIND_NS, 1, 2}});

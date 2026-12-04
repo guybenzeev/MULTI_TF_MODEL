@@ -274,7 +274,132 @@ requested sizes (expected time for hash lookups). Local tracker updates take
 constant time. Persistent tracker storage is O(L + B + C) for chain length L,
 B tracked molecules and C tracked initial clusters, with compact records
 O(B + C). The diagnostic additionally scans O(L + B + C) per event and prints
-one checkpoint at a time. For Phase 2, initialize a tracker once at
-`beginWashout` for each participating worker and feed it the local
-`PastEvent` returned by `applyNextEvent`. The reference validator, full
-rescans, and diagnostic printing stay outside that production path.
+one checkpoint at a time. The reference validator, per-event rescans, and
+diagnostic printing stay outside the production tracking path.
+
+## Phase 2 production cluster washout
+
+Enable the optional trailing `ClusterTrackingConfig` argument independently
+of the existing Gillespie trajectory recording mode. The production interface
+is C++ only. The Python diagnostic retains its existing API.
+
+```cpp
+ClusterTrackingConfig clusters;
+clusters.enabled = true;
+clusters.selection.minimum = 2;
+clusters.retention = ClusterRetention::AGGREGATE_ONLY;
+clusters.detailedIterations = 5;
+clusters.recordInitialSizeDistribution = true;
+clusters.aggregateTimes = {0, 1, 5, 10, 20};
+clusters.physicalSamplingTimes = {0, 1, 5, 10};
+
+chain.parallelOffBindingTest(100, 1000, 8, RecordingMode::WASHOUT_ONLY, {}, clusters);
+auto results = chain.getClusterTrackingResults();
+```
+
+`runOffBindingTest` accepts the same trailing option. Results are an immutable
+snapshot; a caller that holds it can still read it after the chain starts
+another run. A disabled run has no cluster results. Tracking starts once new
+binding is disabled, after dropping the holding time that would cross the
+phase boundary. It receives the existing local edit after each washout
+event. Each OpenMP worker has its own tracker, site buffer, and accumulators.
+Results are merged by logical iteration order, with the existing worker RNG
+assignment and seed strategy.
+
+| Retention | Stored results |
+|---|---|
+| `DETAILED` | Cluster metadata, membership and compact molecule records, including observed departures. `survivalTrajectory(clusterId)` reconstructs the step series from those departures. |
+| `WASHOUT_TIMES_ONLY` | Initial cluster metadata, first departure, extinction time, surviving count and censoring, without constituent records. |
+| `AGGREGATE_ONLY` | Pooled counts, completed-time sums, and any configured grid counters by selected initial size. No individual cluster or iteration records unless physical sampling is requested. |
+
+A detailed prefix applies to global iteration IDs. An explicit prefix with
+`DETAILED` keeps washout-time summaries for the rest; the other modes apply
+as configured outside that prefix. The optional initial histogram counts
+all physical clusters before filtering, pooled and also per retained
+iteration. Phase 2 stores sufficient statistics only for the defined pooled
+counts, completed-time sums, and predefined time grid. Arbitrary retrospective
+statistics or a different grid require individual records.
+
+Sampling is off by default. Specify strictly increasing relative times or a
+positive interval starting at zero. Samples tied with an event see the
+post-event configuration. Multiple samples in an unchanged holding interval
+reuse one physical scan. Explicit times after complete washout are recorded
+as empty, and periodic samples stop at the end of the observed run. Sample
+data are independent of retention mode. Interval sampling has no implicit
+cap; use explicit times if you need to bound the number of samples.
+
+Tracking never ends the simulation when selected clusters empty. Production
+still raises on a stalled washout. Cluster results retain that observation,
+mark surviving cohorts as censored, and leave their extinction times unset.
+The grid includes the last observed configuration for censored clusters,
+then drops those clusters from both the observed count and survivor sum.
+Completed clusters remain observable with zero survivors. Explicit physical
+samples beyond a stalled observation are omitted.
+
+Initialization is O(L) per iteration, plus the requested size filter,
+and local tracking is O(1) per washout event. A detailed trajectory stores
+O(B + C) data for B tracked molecules and C clusters, independent of slides
+and internal state switches. Grid accumulation uses range differences and
+binary searches on observed departures, O((B + C) log G) per iteration on a
+grid of G times. Aggregate-only retained memory is O(K(1 + G)) for K
+observed sizes, plus configured samples. Per-worker active state is
+O(L + B + C) with O(K(1 + G)) counters. Optional physical scans add O(L)
+per sampled state.
+
+`make benchmark-cluster` runs serial and four-thread cases in fresh
+processes with identical settings. The final instrumented run for each
+executor reports detector and tracker time summed across workers. Its
+per-event clock reads add overhead, so the earlier rows measure runtime
+without instrumentation.
+
+### Phase 2 validation and scaling
+
+Run the existing C++ and Python tests, the Phase 1 diagnostic suite, and
+the standalone Phase 2 validation with one command. Point `PYTHON` to an
+environment with the Python test dependencies installed. Make selects
+Homebrew GCC on macOS when available.
+
+```sh
+PYTHON=python3 tests/run_cluster_phase2_tests.sh
+```
+
+Use `make test-cluster-phase2` to run only the independent native validation.
+It compares diagnostic records at native precision, replays full trajectories
+with a separate identity tracker, and checks constant-rate dissociation against
+analytical expectations. The OpenMP tests require teams of up to 11 workers.
+
+```sh
+python3 tests/run_cluster_phase2_benchmark.py
+python3 tests/run_cluster_phase2_benchmark.py --lengths 256 --iterations 10000 --threads 4 --modes aggregate prefix prefix100
+```
+
+The benchmark reports medians from three fresh processes by default. It
+reports process peak RSS alongside the tracking-disabled baseline and measures
+scan and tracker time in a separate instrumented run. `--stress` selects the
+full 256/1000-site, 100/1000/10000-cycle, and 1/4/11-worker matrix. Use
+`--repeats`, `--lengths`, `--iterations`, `--threads`, and `--modes` to
+limit the workload. The C++ accessors `getNumAppliedEvents()` and
+`getNumWashoutWorkers()` expose the actual event count and team size without
+recording complete event histories. The washout duration vector still uses
+space proportional to the number of iterations.
+
+Use a separate build directory when changing sanitizer flags.
+
+```sh
+ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
+make BUILD_DIR=/tmp/multitf-asan \
+  CXXFLAGS='-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined' \
+  LDFLAGS='-fsanitize=address,undefined' test-cluster-phase2
+```
+
+For ThreadSanitizer, substitute `-fsanitize=thread` with a compiler and
+OpenMP runtime that support it. On the tested Apple Silicon setup, GCC 16
+required the Xcode ThreadSanitizer runtime to be linked explicitly.
+
+```sh
+tsan_lib_dir="$(xcrun clang++ --print-resource-dir)/lib/darwin"
+TSAN_OPTIONS=halt_on_error=1 make CXX=g++-16 BUILD_DIR=/tmp/multitf-tsan \
+  CXXFLAGS='-O1 -g -fno-omit-frame-pointer -fsanitize=thread' \
+  LDFLAGS="-fsanitize=thread $tsan_lib_dir/libclang_rt.tsan_osx_dynamic.dylib -Wl,-rpath,$tsan_lib_dir" \
+  test-cluster-phase2
+```

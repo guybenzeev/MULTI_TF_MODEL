@@ -90,6 +90,11 @@ void ClusterTracker::finish() {
     for (auto& cluster : clusters_) cluster.censored = !cluster.washoutTime;
 }
 
+std::pair<std::vector<InitialCluster>, std::vector<TrackedMolecule>> ClusterTracker::takeRecords() {
+    if (!finished_) throw std::logic_error("Finish cluster observation before taking its records.");
+    return {std::move(clusters_), std::move(molecules_)};
+}
+
 ClusterTracker::SiteKind ClusterTracker::siteKind(int position, const State& state) const {
     if (headIds_.at(position) >= 0) return SiteKind::TRACKED_HEAD;
     if (headIds_[position] == untracked) return SiteKind::UNTRACKED_HEAD;

@@ -14,6 +14,9 @@
 #include "FenwickTree.h"
 #include "TrajectoryData.h"
 #include "ClusterWashoutDiagnostic.h"
+#include "ClusterTrackingResult.h"
+
+class ClusterWashoutRecorder;
 
 /**
  * @file MultiTFMarkovChain.h
@@ -71,15 +74,18 @@ public:
      * @param iterations Number of cycles to run in one trajectory.
      * @param mode Controls whether to retain event histories when no prefix is supplied.
      * @param numFullTrajectories Optional number of leading cycles to record in full.
+     * @param clusters Independent, optional washout cluster recorder settings.
      */
     void runOffBindingTest(float onBindingTime, int iterations,
                            RecordingMode mode = RecordingMode::FULL_TRAJECTORY,
-                           std::optional<int> numFullTrajectories = {});
+                           std::optional<int> numFullTrajectories = {},
+                           const ClusterTrackingConfig& clusters = {});
 
     /** @brief Runs independent off-binding cycles using up to numThreads workers. */
     void parallelOffBindingTest(float onBindingTime, int iterations, int numThreads,
                                 RecordingMode mode = RecordingMode::FULL_TRAJECTORY,
-                                std::optional<int> numFullTrajectories = {});
+                                std::optional<int> numFullTrajectories = {},
+                                const ClusterTrackingConfig& clusters = {});
 
     /** Serial, checked diagnostic; leaves the chain at the final observed configuration. */
     ClusterWashoutResult clusterWashoutTest(float onBindingTime, std::ostream& out,
@@ -111,6 +117,10 @@ public:
     }
 
     std::size_t getNumEvents() const { return history_->events.size(); }
+    /** Applied events in the current run, including events outside the retained trajectory. */
+    std::size_t getNumAppliedEvents() const { return appliedEvents_; }
+    /** Team size used by the most recent successful washout run, or zero for no cycles. */
+    int getNumWashoutWorkers() const { return washoutWorkers_; }
     int getLength() const { return length_; }
     int getNumSides() const { return topo_.getNumSides(); }
     int getNumProteins() const { return topo_.getNumProteins(); }
@@ -132,6 +142,8 @@ public:
     std::shared_ptr<const TrajectoryData> getTrajectoryData() const { return history_; }
     /** Returns the compact duration buffer, or null before a completed off-binding run. */
     std::shared_ptr<const std::vector<double>> getWashoutDurations() const { return washoutDurations_; }
+    /** Null when tracking was disabled. Kept snapshots remain valid across runs. */
+    std::shared_ptr<const ClusterTrackingResult> getClusterTrackingResults() const { return clusterResults_; }
     std::size_t getNumFullTrajectories() const { return history_->markers.size() / 2; }
     std::size_t getNumSimulatedIterations() const { return washoutDurations_ ? washoutDurations_->size() : 0; }
     void requireTrajectory() const;
@@ -149,7 +161,7 @@ private:
     void captureInitialState();
 
     /** @brief Simulates one off-binding cycle and returns its washout duration. */
-    double runOffBindingCycle(float onBindingTime, bool record);
+    double runOffBindingCycle(float onBindingTime, bool record, int iteration, ClusterWashoutRecorder* clusters);
     double beginWashout(float onBindingTime, bool record);
     double advanceWashoutClock();
     std::vector<bool> bindingFlags() const;
@@ -172,6 +184,9 @@ private:
 
     std::shared_ptr<TrajectoryData> history_ = std::make_shared<TrajectoryData>();
     std::shared_ptr<const std::vector<double>> washoutDurations_;
+    std::shared_ptr<const ClusterTrackingResult> clusterResults_;
+    std::size_t appliedEvents_ = 0;
+    int washoutWorkers_ = 0;
     int currentOccupancy_ = 0;
     double onBindingTime_ = 0.0;
     bool offBindingRun_ = false;

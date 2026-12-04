@@ -4,6 +4,7 @@
 #include "TrajectoryData.h"
 #include <optional>
 #include <unordered_map>
+#include <utility>
 
 struct ClusterSizeSelection {
     std::optional<std::vector<int>> sizes;
@@ -67,6 +68,8 @@ public:
     SiteKind siteKind(int position, const State& state) const;
     const std::vector<TrackedMolecule>& molecules() const { return molecules_; }
     const std::vector<InitialCluster>& clusters() const { return clusters_; }
+    /** Transfer completed or censored records. Initialize again before further tracking. */
+    std::pair<std::vector<InitialCluster>, std::vector<TrackedMolecule>> takeRecords();
 
 private:
     static constexpr int empty = -1;

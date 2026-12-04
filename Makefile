@@ -15,9 +15,9 @@ endif
 endif
 
 SOURCES := $(filter-out src/Main.cpp,$(wildcard src/*.cpp))
-HEADERS := $(wildcard include/*.h)
+HEADERS := $(wildcard include/*.h src/*.h)
 
-.PHONY: all test benchmark python test-python clean
+.PHONY: all test test-cluster-phase2 benchmark benchmark-cluster python test-python clean
 all: $(BUILD_DIR)/multitf-model
 
 $(BUILD_DIR):
@@ -26,18 +26,39 @@ $(BUILD_DIR):
 $(BUILD_DIR)/multitf-model: src/Main.cpp $(SOURCES) $(HEADERS) | $(BUILD_DIR)
 	$(CXX) $(CPPFLAGS) -Iinclude $(CXXFLAGS) -std=c++17 $(OPENMP_CXXFLAGS) $(filter %.cpp,$^) $(LDFLAGS) $(OPENMP_LDLIBS) $(LDLIBS) -o $@
 
+$(BUILD_DIR)/cluster-phase2-validation: tests/test_cluster_tracking_phase2.cpp $(SOURCES) $(HEADERS) | $(BUILD_DIR)
+	$(CXX) $(CPPFLAGS) -Iinclude $(CXXFLAGS) -std=c++17 $(OPENMP_CXXFLAGS) $(filter %.cpp,$^) $(LDFLAGS) $(OPENMP_LDLIBS) $(LDLIBS) -o $@
+
+test-cluster-phase2: $(BUILD_DIR)/cluster-phase2-validation
+	OMP_DYNAMIC=FALSE $(BUILD_DIR)/cluster-phase2-validation
+
 $(BUILD_DIR)/parallel-off-binding-test: tests/parallel_off_binding.cpp $(SOURCES) $(HEADERS) | $(BUILD_DIR)
 	$(CXX) $(CPPFLAGS) -Iinclude $(CXXFLAGS) -std=c++17 $(OPENMP_CXXFLAGS) $(filter %.cpp,$^) $(LDFLAGS) $(OPENMP_LDLIBS) $(LDLIBS) -o $@
 
 $(BUILD_DIR)/cluster-tracking-test: tests/cluster_tracking.cpp $(SOURCES) $(HEADERS) | $(BUILD_DIR)
 	$(CXX) $(CPPFLAGS) -Iinclude $(CXXFLAGS) -std=c++17 $(OPENMP_CXXFLAGS) $(filter %.cpp,$^) $(LDFLAGS) $(OPENMP_LDLIBS) $(LDLIBS) -o $@
 
-test: $(BUILD_DIR)/parallel-off-binding-test $(BUILD_DIR)/cluster-tracking-test
+$(BUILD_DIR)/cluster-washout-production-test: tests/cluster_washout_production.cpp $(SOURCES) $(HEADERS) | $(BUILD_DIR)
+	$(CXX) $(CPPFLAGS) -Iinclude $(CXXFLAGS) -std=c++17 $(OPENMP_CXXFLAGS) $(filter %.cpp,$^) $(LDFLAGS) $(OPENMP_LDLIBS) $(LDLIBS) -o $@
+
+test: $(BUILD_DIR)/parallel-off-binding-test $(BUILD_DIR)/cluster-tracking-test $(BUILD_DIR)/cluster-washout-production-test
 	cd $(BUILD_DIR) && ./parallel-off-binding-test
 	$(BUILD_DIR)/cluster-tracking-test
+	$(BUILD_DIR)/cluster-washout-production-test
 
 benchmark: $(BUILD_DIR)/parallel-off-binding-test
 	$(BUILD_DIR)/parallel-off-binding-test --benchmark
+
+$(BUILD_DIR)/benchmark-cluster-washout: tests/benchmark_cluster_washout.cpp $(SOURCES) $(HEADERS) | $(BUILD_DIR)
+	$(CXX) $(CPPFLAGS) -Iinclude $(CXXFLAGS) -std=c++17 $(OPENMP_CXXFLAGS) $(filter %.cpp,$^) $(LDFLAGS) $(OPENMP_LDLIBS) $(LDLIBS) -o $@
+
+benchmark-cluster: $(BUILD_DIR)/benchmark-cluster-washout
+	@for threads in 0 4; do \
+		for mode in off detailed times aggregate prefix sampled; do \
+			$(BUILD_DIR)/benchmark-cluster-washout $$mode $$threads || exit $$?; \
+		done; \
+		$(BUILD_DIR)/benchmark-cluster-washout aggregate $$threads timing || exit $$?; \
+	done
 
 ifneq ($(filter python test-python,$(MAKECMDGOALS)),)
 PYTHON_SUFFIX := $(shell $(PYTHON) -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX") or ".so")')
@@ -56,4 +77,6 @@ endif
 
 clean:
 	$(RM) "$(BUILD_DIR)/multitf-model" "$(BUILD_DIR)/parallel-off-binding-test" \
-		"$(BUILD_DIR)/cluster-tracking-test" "$(BUILD_DIR)"/multitf*.so
+		"$(BUILD_DIR)/cluster-tracking-test" "$(BUILD_DIR)/cluster-washout-production-test" \
+		"$(BUILD_DIR)/benchmark-cluster-washout" "$(BUILD_DIR)/cluster-phase2-validation" \
+		"$(BUILD_DIR)"/multitf*.so

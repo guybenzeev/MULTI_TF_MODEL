@@ -1,5 +1,6 @@
 // MultiTFMarkovChain.cpp
 #include "MultiTFMarkovChain.h"
+#include "ClusterWashoutRecorder.h"
 #include "FenwickTree.h"
 #include "TrajectoryAnalysis.h"
 #include <iostream>
@@ -276,11 +277,13 @@ void MultiTFMarkovChain::runSimulation(double runTime) {
 }
 
 void MultiTFMarkovChain::runOffBindingTest(float onBindingTime, int iterations,
-                                          RecordingMode mode, std::optional<int> numFullTrajectories) {
+                                          RecordingMode mode, std::optional<int> numFullTrajectories,
+                                          const ClusterTrackingConfig& clusters) {
     if (!std::isfinite(onBindingTime) || onBindingTime < 0.0f) {
         throw std::invalid_argument("On-binding time must be finite and nonnegative.");
     }
     const int fullCount = fullTrajectoryCount(iterations, mode, numFullTrajectories);
+    ClusterWashoutRecorder::validate(clusters, iterations);
 
     clearTrajectory();
     offBindingRun_ = true;
@@ -289,21 +292,40 @@ void MultiTFMarkovChain::runOffBindingTest(float onBindingTime, int iterations,
     if (iterations == 0) {
         if (mode == RecordingMode::FULL_TRAJECTORY && !numFullTrajectories) captureInitialState();
         washoutDurations_ = std::move(durations);
+        if (clusters.enabled) {
+            auto result = std::make_shared<ClusterTrackingResult>();
+            result->aggregateTimes = clusters.aggregateTimes;
+            clusterResults_ = std::move(result);
+        }
         return;
     }
+    std::optional<ClusterWashoutRecorder> recorder;
+    if (clusters.enabled) recorder.emplace(clusters, getProteinWidths(), getNumSides());
+    const auto publishClusters = [&] {
+        if (!recorder) return;
+        auto result = std::make_shared<ClusterTrackingResult>();
+        result->aggregateTimes = clusters.aggregateTimes;
+        recorder->mergeInto(*result);
+        ClusterWashoutRecorder::finalize(*result);
+        clusterResults_ = std::move(result);
+    };
     const auto originalBindingFlags = bindingFlags();
 
     try {
         for (int iteration = 0; iteration < iterations; ++iteration) {
             std::cout << "Off-binding test iteration " << (iteration + 1) << "/" << iterations << "\n";
-            (*durations)[iteration] = runOffBindingCycle(onBindingTime, iteration < fullCount);
+            (*durations)[iteration] = runOffBindingCycle(onBindingTime, iteration < fullCount, iteration,
+                                                        recorder ? &*recorder : nullptr);
         }
     } catch (...) {
         restoreBindingFlags(originalBindingFlags);
+        publishClusters();
         throw;
     }
     restoreBindingFlags(originalBindingFlags);
     washoutDurations_ = std::move(durations);
+    washoutWorkers_ = 1;
+    publishClusters();
 }
 
 std::vector<bool> MultiTFMarkovChain::bindingFlags() const {
@@ -348,18 +370,29 @@ double MultiTFMarkovChain::advanceWashoutClock() {
     return holdingTime;
 }
 
-double MultiTFMarkovChain::runOffBindingCycle(float onBindingTime, bool record) {
+double MultiTFMarkovChain::runOffBindingCycle(float onBindingTime, bool record, int iteration,
+                                             ClusterWashoutRecorder* clusters) {
     const double bindingEndTime = beginWashout(onBindingTime, record);
+    if (clusters) clusters->begin(iteration, currentChain_, bindingEndTime, currentOccupancy_);
     while (currentOccupancy_ > 0) {
+        // Retain censored results for a stalled cycle, then preserve the
+        // original simulation error from advanceWashoutClock().
+        if (clusters && totalExitRate_ <= 0) {
+            clusters->finish(currentChain_, currentTime_, currentOccupancy_, false);
+        }
         advanceWashoutClock();
-        applyNextEvent(record);
+        if (clusters) clusters->beforeEdit(currentChain_, currentTime_);
+        const auto event = applyNextEvent(record);
+        if (clusters) clusters->observe(event, currentTime_);
     }
+    if (clusters) clusters->finish(currentChain_, currentTime_, currentOccupancy_, true);
     if (record) history_->markers.push_back({history_->times.size(), currentTime_, "empty"});
     return currentTime_ - bindingEndTime;
 }
 
 void MultiTFMarkovChain::parallelOffBindingTest(float onBindingTime, int iterations, int numThreads,
-                                               RecordingMode mode, std::optional<int> numFullTrajectories) {
+                                               RecordingMode mode, std::optional<int> numFullTrajectories,
+                                               const ClusterTrackingConfig& clusters) {
     if (!std::isfinite(onBindingTime) || onBindingTime < 0.0f) {
         throw std::invalid_argument("On-binding time must be finite and nonnegative.");
     }
@@ -368,16 +401,18 @@ void MultiTFMarkovChain::parallelOffBindingTest(float onBindingTime, int iterati
         throw std::invalid_argument("Threads must be positive.");
     }
     if (iterations == 0) {
-        runOffBindingTest(onBindingTime, 0, mode, numFullTrajectories);
+        runOffBindingTest(onBindingTime, 0, mode, numFullTrajectories, clusters);
         return;
     }
 #ifndef _OPENMP
     throw std::runtime_error("parallelOffBindingTest requires an OpenMP build.");
 #else
+    ClusterWashoutRecorder::validate(clusters, iterations);
     struct Worker {
         std::unique_ptr<SubChainTopo> topology;
         std::unique_ptr<MultiTFMarkovChain> chain;
         std::exception_ptr error;
+        std::optional<ClusterWashoutRecorder> recorder;
         std::size_t eventOffset = 0;
         double timeOffset = 0;
     };
@@ -388,6 +423,16 @@ void MultiTFMarkovChain::parallelOffBindingTest(float onBindingTime, int iterati
     const int firstParallelIteration = nonemptyStart ? 1 : 0;
     const int workerCount = std::min(numThreads, std::max(1, iterations - firstParallelIteration));
     std::vector<Worker> workers(workerCount);
+    const auto publishClusters = [&] {
+        if (!clusters.enabled) return;
+        auto result = std::make_shared<ClusterTrackingResult>();
+        result->aggregateTimes = clusters.aggregateTimes;
+        for (auto& worker : workers) {
+            if (worker.recorder) worker.recorder->mergeInto(*result);
+        }
+        ClusterWashoutRecorder::finalize(*result);
+        clusterResults_ = std::move(result);
+    };
     auto seedSource = rng_;
     const auto seedWord1 = seedSource();
     const auto seedWord2 = seedSource();
@@ -410,20 +455,34 @@ void MultiTFMarkovChain::parallelOffBindingTest(float onBindingTime, int iterati
             std::seed_seq seed{seedWord1, seedWord2, static_cast<std::mt19937::result_type>(id)};
             worker.chain->rng_.seed(seed);
         }
+        if (clusters.enabled) {
+            worker.recorder.emplace(clusters, worker.chain->getProteinWidths(), worker.chain->getNumSides());
+        }
     };
 
+    const auto simulateIteration = [&](Worker& worker, int iteration) {
+        (*durations)[iteration] = worker.chain->runOffBindingCycle(
+            onBindingTime, iteration < fullCount, iteration, worker.recorder ? &*worker.recorder : nullptr);
+    };
     if (nonemptyStart) {
-        initializeWorker(0);
-        (*durations)[0] = workers[0].chain->runOffBindingCycle(onBindingTime, fullCount > 0);
+        try {
+            initializeWorker(0);
+            simulateIteration(workers[0], 0);
+        } catch (...) {
+            publishClusters();
+            throw;
+        }
     }
 
+    int actualWorkers = 1;
     if (firstParallelIteration < iterations) {
         #pragma omp parallel num_threads(workerCount)
         {
             // Clone serially so custom clone implementations need no concurrent access.
             #pragma omp single
             {
-                for (int id = firstParallelIteration; id < omp_get_num_threads(); ++id) {
+                actualWorkers = omp_get_num_threads();
+                for (int id = firstParallelIteration; id < actualWorkers; ++id) {
                     try {
                         initializeWorker(id);
                     } catch (...) {
@@ -438,7 +497,7 @@ void MultiTFMarkovChain::parallelOffBindingTest(float onBindingTime, int iterati
             for (int iteration = firstParallelIteration; iteration < iterations; ++iteration) {
                 if (!worker.error) {
                     try {
-                        (*durations)[iteration] = worker.chain->runOffBindingCycle(onBindingTime, iteration < fullCount);
+                        simulateIteration(worker, iteration);
                     } catch (...) {
                         worker.error = std::current_exception();
                     }
@@ -449,6 +508,7 @@ void MultiTFMarkovChain::parallelOffBindingTest(float onBindingTime, int iterati
 
     std::size_t eventCount = 0;
     double totalTime = 0;
+    publishClusters();
     for (auto& worker : workers) {
         if (worker.error) {
             std::rethrow_exception(worker.error);
@@ -457,6 +517,7 @@ void MultiTFMarkovChain::parallelOffBindingTest(float onBindingTime, int iterati
             worker.eventOffset = eventCount;
             worker.timeOffset = totalTime;
             eventCount += worker.chain->history_->events.size();
+            appliedEvents_ += worker.chain->appliedEvents_;
             totalTime += worker.chain->currentTime_;
         }
     }
@@ -506,6 +567,7 @@ void MultiTFMarkovChain::parallelOffBindingTest(float onBindingTime, int iterati
     currentTime_ = totalTime;
     currentOccupancy_ = merged.currentOccupancy_;
     washoutDurations_ = std::move(durations);
+    washoutWorkers_ = actualWorkers;
     offBindingRun_ = true;
     onBindingTime_ = onBindingTime;
 #endif
@@ -519,6 +581,9 @@ void MultiTFMarkovChain::resetTrajectory() {
 void MultiTFMarkovChain::clearTrajectory() {
     history_ = std::make_shared<TrajectoryData>();
     washoutDurations_.reset();
+    clusterResults_.reset();
+    appliedEvents_ = 0;
+    washoutWorkers_ = 0;
     currentOccupancy_ = countBoundMolecules();
     offBindingRun_ = false;
     onBindingTime_ = 0.0;
@@ -574,6 +639,7 @@ PastEvent MultiTFMarkovChain::applyNextEvent(bool record) {
         --currentOccupancy_;
     }
     const PastEvent event{selectedSubChainIndex_, nextEdit};
+    ++appliedEvents_;
     if (record) {
         history_->times.push_back(currentTime_);
         history_->events.push_back(event);
